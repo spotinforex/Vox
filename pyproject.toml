@@ -4,4 +4,10 @@ version = "0.1.0"
 description = "Vox, a voice-based marketplace for people without internet."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "fastapi>=0.168.1",
+    "google-genai>=3.11.0",
+    "python-dotenv>=1.2.4",
+    "twilio>=9.14.1",
+    "uvicorn[standard]>=0.58.0",
+]
