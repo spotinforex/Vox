@@ -14,15 +14,15 @@ for line in open(path, encoding="utf-8"):
         continue
     ev = e["event"]
     if ev == "first_token":
-        series["first_token (prompt -> first word sent to Twilio)"].append(e["ms_since_prompt"])
+        series["first word (prompt -> first text sent to Twilio)"].append(e["ms_since_prompt"])
     elif ev == "llm_round":
-        for k in ("connect_ms", "ttft_ms", "total_ms"):
-            if e.get(k) is not None:
-                series[f"gemini {k}"].append(e[k])
-        if e.get("thought_tokens"):
-            series["gemini thought_tokens"].append(e["thought_tokens"])
+        series["backboard LLM round (total)"].append(e["total_ms"])
+        if e.get("ttft_ms") is not None:
+            series["backboard ttft (request -> first text)"].append(e["ttft_ms"])
     elif ev == "tool":
         series[f"tool {e['name']}"].append(e["ms"])
+    elif ev == "create_thread":
+        series["backboard create_thread"].append(e["ms"])
     elif ev == "twilio_calls_create":
         series["twilio calls.create"].append(e["ms"])
     elif ev == "call_setup" and "ring_to_connect_ms" in e:
@@ -35,7 +35,7 @@ for line in open(path, encoding="utf-8"):
         errors += 1
 
 
-def pct(xs, p): 
+def pct(xs, p):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, round(p / 100 * (len(xs) - 1)))]
 

@@ -1,11 +1,12 @@
-"""Vox: voice marketplace on Twilio ConversationRelay (FastAPI + Gemini), with latency logging.
+"""Vox: voice marketplace on Twilio ConversationRelay (FastAPI + Backboard, streaming), with latency logging.
 
 Run:
-  pip install fastapi "uvicorn[standard]" twilio google-genai python-dotenv
-  .env: PUBLIC_HOST, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_NUMBER, GEMINI_API_KEY
+  pip install fastapi "uvicorn[standard]" twilio backboard-sdk python-dotenv
+  .env: PUBLIC_HOST, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_NUMBER, BACKBOARD_API_KEY
   uvicorn vox_server:app --port 8000
 Point your Twilio number's Voice webhook at https://$PUBLIC_HOST/voice
 
+Set VOX_STREAM=0 to fall back to non-streaming replies (default is streaming).
 Latency events are written as JSON lines to stdout and to vox_events.jsonl.
 Summarize them with:  python latency_report.py
 """
@@ -15,11 +16,11 @@ import logging
 import os
 import statistics
 import time
+from contextlib import asynccontextmanager
 
+from backboard import BackboardAPIError, BackboardClient, ToolCall
 from dotenv import load_dotenv
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
-from google import genai
-from google.genai import types
 from twilio.rest import Client
 
 load_dotenv(override=True)  # the .env file wins over stale shell variables
@@ -36,14 +37,36 @@ PUBLIC_HOST = need("PUBLIC_HOST")  # e.g. abc123.ngrok.app, no https://
 TWILIO_NUMBER = need("TWILIO_NUMBER")
 TWILIO_ACCOUNT_SID = need("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = need("TWILIO_AUTH_TOKEN")
-GEMINI_API_KEY = need("GEMINI_API_KEY")
-MODEL = os.getenv("VOX_MODEL", "gemini-4-hydrogen")
+BACKBOARD_API_KEY = need("BACKBOARD_API_KEY")
+PROVIDER = os.getenv("VOX_LLM_PROVIDER", "openai")
+MODEL = os.getenv("VOX_MODEL", "gpt-4o-mini")
 LANGUAGE = os.getenv("VOX_LANGUAGE", "en-US")  # try en-NG; see ConversationRelay voice docs
 LOG_FILE = os.getenv("VOX_LOG_FILE", "vox_events.jsonl")
+STREAM = os.getenv("VOX_STREAM", "1") == "1"
+MAX_TOOL_ROUNDS = 4
 
 twilio = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-gemini = genai.Client(api_key=GEMINI_API_KEY)
-app = FastAPI()
+bb = BackboardClient(api_key=BACKBOARD_API_KEY, timeout=20)
+ASSISTANT_ID: str | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    """Create (or update) the Backboard assistant once at startup; each call gets its own thread."""
+    global ASSISTANT_ID
+    t0 = time.perf_counter()
+    existing = await bb.list_assistants(name="Vox", limit=1)
+    if existing:
+        a = await bb.update_assistant(existing[0].assistant_id, system_prompt=BASE_PROMPT, tools=BB_TOOLS)
+    else:
+        a = await bb.create_assistant(name="Vox", system_prompt=BASE_PROMPT, tools=BB_TOOLS)
+    ASSISTANT_ID = str(a.assistant_id)
+    ev("assistant_ready", assistant_id=ASSISTANT_ID, reused=bool(existing), ms=ms(t0))
+    yield
+    await bb.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
 
 # In-memory store for the demo. Swap for SQLite/Postgres once the calls work.
 USERS: dict[str, dict] = {}  # phone -> {name, location, role}
@@ -186,6 +209,12 @@ TOOLS = [
     },
 ]
 
+# Backboard takes OpenAI-style tool definitions
+BB_TOOLS = [
+    {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+    for t in TOOLS
+]
+
 
 async def run_tool(s: dict, name: str, a: dict) -> dict:
     phone = s["phone"]
@@ -214,7 +243,7 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             ]
         }
     if name == "place_order":
-        l = LISTINGS[int(a["listing_id"]) - 1]  # Gemini returns numbers as floats
+        l = LISTINGS[int(a["listing_id"]) - 1]
         if a["max_price"] < l["min_price"]:
             return {"ok": False, "reason": "price too low for this seller"}
         oid = len(ORDERS) + 1
@@ -232,115 +261,184 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
     return {"ok": False, "reason": "unknown tool"}
 
 
-# ---------- 3. Prompt ----------
-def system_prompt(s: dict) -> str:
-    base = (
-        "You are Vox, an automated AI phone assistant for a voice marketplace for farmers and buyers in Nigeria. "
-        "This is a phone call: speak in short, plain sentences, no lists or markdown, one question at a time. "
-        "Say you are an automated assistant when you greet. Prices are naira per tonne. "
-        "Read back names, quantities and prices and get a clear yes before saving anything. "
-        "Never invent prices or listings; use the tools. If you mishear twice, say so and move on."
-    )
+# ---------- 3. Prompts ----------
+# The assistant's system prompt is fixed at startup. Per-call context goes in the first message of each thread.
+BASE_PROMPT = (
+    "You are Vox, an automated AI phone assistant for a voice marketplace for farmers and buyers in Nigeria. "
+    "This is a phone call: speak in short, plain sentences, no lists or markdown, one question at a time. "
+    "Say you are an automated assistant when you greet. Prices are naira per tonne. "
+    "Read back names, quantities and prices and get a clear yes before saving anything. "
+    "Never invent prices or listings; use the tools. If you mishear twice, say so and move on. "
+    "The first message of each call starts with a CALL CONTEXT block that tells you who is calling and what to do. "
+    "Farmer callbacks: when the farmer states a price, call farmer_price and follow the result exactly: "
+    "accept -> confirm the price and ask about pickup; counter -> offer that price; "
+    "escalate -> say a Vox team member will call them. Never offer a price the tool did not give you."
+)
+
+
+def call_context(s: dict) -> str:
     if s["order_id"]:
         o = ORDERS[s["order_id"]]
         l = LISTINGS[o["listing_id"] - 1]
-        return base + (
-            f" This is a callback to the farmer who listed {l['crop']}. A buyer wants {o['quantity_tonnes']} tonnes "
-            f"at {o['offer']} naira per tonne. Ask if they accept. When they state a price, call farmer_price and "
-            "follow the result exactly: accept -> confirm the price and ask about pickup; counter -> offer that price; "
-            "escalate -> say a Vox team member will call them. Never offer a price the tool did not give you."
+        return (
+            f"CALL CONTEXT: outbound callback to the farmer who listed {l['crop']}. A buyer wants "
+            f"{o['quantity_tonnes']} tonnes at {o['offer']} naira per tonne. Ask if they accept."
         )
     user = USERS.get(s["phone"])
     if user:
-        return base + f" Known caller: {user}. Greet them by name. Sellers list produce; buyers search and order."
-    return base + (
-        " Unknown caller. Ask permission to save their details, then their name, location, and whether they "
-        "sell or buy. Confirm, then call register_caller."
+        return (
+            f"CALL CONTEXT: inbound call from a known caller: {user}. Greet them by name. "
+            "Sellers list produce; buyers search and order."
+        )
+    return (
+        "CALL CONTEXT: inbound call from an unknown caller. Ask permission to save their details, then their "
+        "name, location, and whether they sell or buy. Confirm, then call register_caller."
     )
 
 
-# ---------- 4. WebSocket: the ConversationRelay loop ----------
-GEMINI_TOOLS = [
-    types.Tool(
-        function_declarations=[
-            {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]} for t in TOOLS
-        ]
-    )
-]
-
-
-def gen_config(s: dict) -> types.GenerateContentConfig:
-    return types.GenerateContentConfig(
-        system_instruction=system_prompt(s),
-        tools=GEMINI_TOOLS,
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        max_output_tokens=1024,
-        thinking_config=types.ThinkingConfig(thinking_level="LOW"),  # default "high" is too slow for a phone call
-    )
-
-
+# ---------- 4. WebSocket: the ConversationRelay loop (Backboard, streaming or not) ----------
 async def send_text(ws: WebSocket, token: str, last: bool):
     await ws.send_text(json.dumps({"type": "text", "token": token, "last": last}))
 
 
+def msg_field(resp, key: str):
+    return resp.messages[-1].get(key) if resp.messages else None
+
+
+async def emit(ws: WebSocket, s: dict, tok: str, state: dict, t_prompt: float, turn: int):
+    """Send one piece of reply text to Twilio and record time-to-first-word."""
+    if not state["first_sent"]:
+        state["first_sent"] = True
+        first_ms = ms(t_prompt)
+        s["first_token_ms"].append(first_ms)
+        ev("first_token", call_sid=s["call_sid"], turn=turn, ms_since_prompt=first_ms)
+    state["chars"] += len(tok)
+    await send_text(ws, tok, False)
+
+
+def extract_tool_calls(e: dict) -> list:
+    """Backboard's streaming tool-call event shape is undocumented, so look in the usual places."""
+    raw = e.get("tool_calls")
+    if not raw and isinstance(e.get("message"), dict):
+        raw = e["message"].get("tool_calls")
+    if not raw:
+        for m in e.get("messages") or []:
+            if isinstance(m, dict) and m.get("tool_calls"):
+                raw = m["tool_calls"]
+    calls = []
+    for tc in raw if isinstance(raw, list) else []:
+        try:
+            calls.append(ToolCall.model_validate(tc))
+        except Exception:
+            ev("tool_call_parse_error", sample=str(tc)[:300])
+    return calls
+
+
+async def consume_stream(ws, s, events, state, t_prompt, turn, t_req):
+    """Forward text deltas to Twilio as they arrive. Returns (tool_calls, ttft_ms, usage)."""
+    calls, usage, seen, ttft = [], {}, set(), None
+    try:
+        async for e in events:
+            if not isinstance(e, dict):
+                continue
+            if e.get("run_id"):
+                s["pending_run"] = e["run_id"]
+            for k in ("input_tokens", "output_tokens"):
+                if e.get(k) is not None:
+                    usage[k] = e[k]
+            et = e.get("type")
+            if et == "content_streaming":
+                tok = e.get("content") or ""
+                if tok:
+                    if ttft is None:
+                        ttft = ms(t_req)
+                    await emit(ws, s, tok, state, t_prompt, turn)
+                continue
+            found = extract_tool_calls(e)
+            if found:
+                calls = found
+            if et not in seen and et != "reasoning_streaming":
+                seen.add(et)  # discovery log: shows the real event shapes on your first tool turn
+                ev("stream_event", call_sid=s["call_sid"], turn=turn, type=et, keys=sorted(e)[:15],
+                   has_tool_calls=bool(found))
+    except BackboardAPIError as err:
+        # The SDK raises when a run ends in a non-completed state, which a tool-call stop can look like.
+        if not (calls and "requires_action" in str(err).lower()):
+            raise
+        ev("stream_ended_requires_action", call_sid=s["call_sid"], turn=turn)
+    return calls, ttft, usage
+
+
 async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn: int):
     sid = s["call_sid"]
-    s["history"].append(types.Content(role="user", parts=[types.Part(text=user_text)]))
-    first_sent, rounds, tools_used, chars = False, 0, [], 0
+    if s["pending_run"]:  # a previous turn was cancelled mid-run (cancel_run is idempotent)
+        t0 = time.perf_counter()
+        try:
+            await bb.cancel_run(s["thread_id"], s["pending_run"])
+            ev("cancel_run", call_sid=sid, turn=turn, ms=ms(t0))
+        except Exception as e:
+            ev("cancel_run_error", call_sid=sid, turn=turn, ms=ms(t0), error=repr(e)[:300])
+        s["pending_run"] = None
+    if not s["thread_id"]:
+        t0 = time.perf_counter()
+        thread = await bb.create_thread(ASSISTANT_ID)
+        s["thread_id"] = str(thread.thread_id)
+        ev("create_thread", call_sid=sid, ms=ms(t0))
+        user_text = f"{call_context(s)}\n\n{user_text}"
+    if s["heard"] is not None:
+        user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
+        s["heard"] = None
+
+    state = {"first_sent": False, "chars": 0}
+    rounds, tools_used, outputs = 0, [], None
     while True:
         rounds += 1
         t_req = time.perf_counter()
-        first_part_ms = ttft_ms = None
-        usage = None
-        parts = []
-        stream = await gemini.aio.models.generate_content_stream(
-            model=MODEL, contents=s["history"], config=gen_config(s)
-        )
-        connect_ms = ms(t_req)  # request sent and response headers received
-        async for chunk in stream:
-            usage = chunk.usage_metadata or usage
-            if not chunk.candidates or not chunk.candidates[0].content:
-                continue
-            for p in chunk.candidates[0].content.parts or []:
-                parts.append(p)  # keep parts as received (Gemini 3+ needs thought signatures echoed back)
-                if first_part_ms is None:
-                    first_part_ms = ms(t_req)
-                if p.text and not p.thought:
-                    if ttft_ms is None:
-                        ttft_ms = ms(t_req)
-                    if not first_sent:
-                        first_sent = True
-                        ev("first_token", call_sid=sid, turn=turn, ms_since_prompt=ms(t_prompt))
-                        s["first_token_ms"].append(ms(t_prompt))
-                    chars += len(p.text)
-                    await send_text(ws, p.text, False)
-        calls = [p.function_call for p in parts if p.function_call]
+        tid = s["thread_id"]
+        if STREAM:
+            if outputs is None:
+                events = await bb.add_message(
+                    thread_id=tid, content=user_text, llm_provider=PROVIDER, model_name=MODEL, stream=True
+                )
+            else:
+                events = await bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=True)
+            calls, ttft, usage = await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+        else:
+            if outputs is None:
+                resp = await bb.add_message(
+                    thread_id=tid, content=user_text, llm_provider=PROVIDER, model_name=MODEL, stream=False
+                )
+            else:
+                resp = await bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=False)
+            calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
+            if calls and resp.run_id:
+                s["pending_run"] = resp.run_id
+            usage = {"input_tokens": msg_field(resp, "input_tokens"), "output_tokens": msg_field(resp, "output_tokens")}
+            ttft = None
+            if resp.content:
+                await emit(ws, s, resp.content, state, t_prompt, turn)
         ev(
-            "llm_round", call_sid=sid, turn=turn, round=rounds, model=MODEL,
-            connect_ms=connect_ms, first_part_ms=first_part_ms, ttft_ms=ttft_ms, total_ms=ms(t_req),
-            prompt_tokens=getattr(usage, "prompt_token_count", None),
-            output_tokens=getattr(usage, "candidates_token_count", None),
-            thought_tokens=getattr(usage, "thoughts_token_count", None),
-            tool_calls=len(calls),
+            "llm_round", call_sid=sid, turn=turn, round=rounds, provider=PROVIDER, model=MODEL, stream=STREAM,
+            ttft_ms=ttft, total_ms=ms(t_req), tool_calls=len(calls), **usage,
         )
-        if not parts:
+        if not calls or rounds > MAX_TOOL_ROUNDS:
+            if not calls:
+                s["pending_run"] = None  # run finished normally
             break
-        s["history"].append(types.Content(role="model", parts=parts))
-        if not calls:
-            break
-        responses = []
-        for fc in calls:
+        outputs = []
+        for tc in calls:
             t_tool = time.perf_counter()
-            out = await run_tool(s, fc.name, dict(fc.args or {}))
-            tools_used.append(fc.name)
-            ev("tool", call_sid=sid, turn=turn, name=fc.name, ms=ms(t_tool), ok=out.get("ok"))
-            responses.append(
-                types.Part(function_response=types.FunctionResponse(id=fc.id, name=fc.name, response={"result": out}))
-            )
-        s["history"].append(types.Content(role="user", parts=responses))
+            out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
+            tools_used.append(tc.function.name)
+            ev("tool", call_sid=sid, turn=turn, name=tc.function.name, ms=ms(t_tool), ok=out.get("ok"))
+            outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
+
+    if state["chars"] == 0:
+        await emit(ws, s, "Sorry, I did not catch that. Could you say it again?", state, t_prompt, turn)
+        ev("empty_reply", call_sid=sid, turn=turn)
     await send_text(ws, "", True)
     s["t_last_done"] = time.perf_counter()
-    ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=chars)
+    ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=state["chars"])
 
 
 async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float):
@@ -349,7 +447,7 @@ async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float):
     s["t_turn"] = t_prompt
     try:
         await _respond(ws, s, user_text, t_prompt, turn)
-    except asyncio.CancelledError:  # caller interrupted or hung up
+    except asyncio.CancelledError:  # caller sent a new prompt or hung up
         ev("turn_cancelled", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt))
         raise
     except Exception as e:
@@ -359,15 +457,6 @@ async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float):
             await ws.send_text(json.dumps({"type": "end"}))
         except Exception:
             pass
-
-
-def trim_last_assistant(s: dict, spoken: str):
-    """After an interruption, keep only what the caller actually heard."""
-    if not s["history"] or s["history"][-1].role != "model":
-        return
-    parts = s["history"][-1].parts or []
-    if all(p.text and not p.function_call for p in parts):
-        s["history"][-1] = types.Content(role="model", parts=[types.Part(text=spoken or "(interrupted)")])
 
 
 @app.websocket("/ws")
@@ -384,7 +473,9 @@ async def ws_endpoint(ws: WebSocket):
                     "phone": msg["to"] if oid else msg["from"],  # outbound: farmer is the "to"
                     "order_id": int(oid) if oid else None,
                     "call_sid": msg.get("callSid"),
-                    "history": [],
+                    "thread_id": None,
+                    "pending_run": None,
+                    "heard": None,
                     "task": None,
                     "turn": 0,
                     "t_start": time.perf_counter(),
@@ -416,14 +507,14 @@ async def ws_endpoint(ws: WebSocket):
                     s["task"].cancel()
                 s["task"] = asyncio.create_task(respond(ws, s, msg["voicePrompt"], t))
             elif kind == "interrupt" and s:
+                spoken = msg.get("utteranceUntilInterrupt", "")
                 ev(
                     "interrupt", call_sid=s["call_sid"], turn=s["turn"],
-                    after_turn_start_ms=ms(s["t_turn"]) if s["t_turn"] else None,
-                    spoken_chars=len(msg.get("utteranceUntilInterrupt", "")),
+                    after_turn_start_ms=ms(s["t_turn"]) if s["t_turn"] else None, spoken_chars=len(spoken),
                 )
                 if s["task"] and not s["task"].done():
                     s["task"].cancel()
-                trim_last_assistant(s, msg.get("utteranceUntilInterrupt", ""))
+                s["heard"] = spoken  # Backboard keeps the history server-side, so tell the model on the next turn
             elif kind == "error":
                 ev("relay_error", call_sid=s["call_sid"] if s else None, detail=msg)
     except WebSocketDisconnect:
@@ -438,3 +529,8 @@ async def ws_endpoint(ws: WebSocket):
                 turns=s["turn"], first_token_p50_ms=round(statistics.median(ft)) if ft else None,
                 first_token_max_ms=max(ft) if ft else None,
             )
+
+@app.get("/")
+async def root():
+    return {"message": "Server working"}
+
