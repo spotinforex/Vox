@@ -1,26 +1,29 @@
-"""Vox: voice marketplace on Twilio ConversationRelay (FastAPI + Gemini).
+"""Vox: voice marketplace on Twilio ConversationRelay (FastAPI + Gemini), with latency logging.
 
 Run:
-  pip install fastapi "uvicorn[standard]" twilio google-genai
-  export PUBLIC_HOST=abc123.ngrok.app   # no https://
-  export TWILIO_ACCOUNT_SID=... TWILIO_AUTH_TOKEN=... TWILIO_NUMBER=+1...
-  export GEMINI_API_KEY=...
+  pip install fastapi "uvicorn[standard]" twilio google-genai python-dotenv
+  .env: PUBLIC_HOST, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_NUMBER, GEMINI_API_KEY
   uvicorn vox_server:app --port 8000
-Then point your Twilio number's Voice webhook at https://$PUBLIC_HOST/voice
+Point your Twilio number's Voice webhook at https://$PUBLIC_HOST/voice
+
+Latency events are written as JSON lines to stdout and to vox_events.jsonl.
+Summarize them with:  python latency_report.py
 """
 import asyncio
 import json
+import logging
 import os
+import statistics
+import time
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
 from twilio.rest import Client
-from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)  # the .env file wins over stale shell variables
 
-load_dotenv()
 
 def need(name: str) -> str:
     value = os.getenv(name)
@@ -28,16 +31,18 @@ def need(name: str) -> str:
         raise RuntimeError(f"Missing environment variable: {name}")
     return value
 
-PUBLIC_HOST = need("PUBLIC_HOST")  
+
+PUBLIC_HOST = need("PUBLIC_HOST")  # e.g. abc123.ngrok.app, no https://
 TWILIO_NUMBER = need("TWILIO_NUMBER")
 TWILIO_ACCOUNT_SID = need("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = need("TWILIO_AUTH_TOKEN")
 GEMINI_API_KEY = need("GEMINI_API_KEY")
 MODEL = os.getenv("VOX_MODEL", "gemini-4-hydrogen")
-LANGUAGE = os.getenv("VOX_LANGUAGE", "en-US")  # try en-NG
+LANGUAGE = os.getenv("VOX_LANGUAGE", "en-US")  # try en-NG; see ConversationRelay voice docs
+LOG_FILE = os.getenv("VOX_LOG_FILE", "vox_events.jsonl")
 
-twilio = Client(TWILIO_ACCOUNT_SID,TWILIO_AUTH_TOKEN)
-gemini = genai.Client(api_key=GEMINI_API_KEY)  
+twilio = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+gemini = genai.Client(api_key=GEMINI_API_KEY)
 app = FastAPI()
 
 # In-memory store for the demo. Swap for SQLite/Postgres once the calls work.
@@ -47,9 +52,33 @@ ORDERS: dict[int, dict] = {}
 _bg: set = set()
 
 
+# ---------- Latency logging ----------
+log = logging.getLogger("vox")
+log.setLevel(logging.INFO)
+log.propagate = False
+for _h in (logging.StreamHandler(), logging.FileHandler(LOG_FILE, encoding="utf-8")):
+    _h.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(_h)
+
+
+def ev(event: str, **fields):
+    """One JSON line per event. 'ts' is wall-clock time, so events line up with Twilio's call logs."""
+    log.info(json.dumps({"ts": round(time.time(), 3), "event": event, **fields}, default=str))
+
+
+def ms(t0: float) -> int:
+    """Milliseconds since t0 (a time.perf_counter() value)."""
+    return round((time.perf_counter() - t0) * 1000)
+
+
+def mask(phone: str | None) -> str:
+    return "***" + phone[-4:] if phone else "?"
+
+
 # ---------- 1. TwiML: connect the call to ConversationRelay ----------
 @app.api_route("/voice", methods=["GET", "POST"])
 async def voice(order_id: int | None = None):
+    ev("voice_webhook", order_id=order_id)
     params = f'<Parameter name="order_id" value="{order_id}"/>' if order_id else ""
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?><Response><Connect>'
@@ -62,12 +91,19 @@ async def voice(order_id: int | None = None):
 async def call_farmer(order_id: int):
     """Outbound call into the same /voice endpoint, with the order as context."""
     phone = LISTINGS[ORDERS[order_id]["listing_id"] - 1]["phone"]
-    await asyncio.to_thread(
-        twilio.calls.create,
-        to=phone,
-        from_=TWILIO_NUMBER,
-        url=f"https://{PUBLIC_HOST}/voice?order_id={order_id}",
-    )
+    t0 = time.perf_counter()
+    try:
+        call = await asyncio.to_thread(
+            twilio.calls.create,
+            to=phone,
+            from_=TWILIO_NUMBER,
+            url=f"https://{PUBLIC_HOST}/voice?order_id={order_id}",
+        )
+    except Exception as e:
+        ev("twilio_calls_create_error", order_id=order_id, ms=ms(t0), error=repr(e)[:300])
+        return
+    ORDERS[order_id]["t_created"] = time.perf_counter()
+    ev("twilio_calls_create", order_id=order_id, ms=ms(t0), call_sid=getattr(call, "sid", None), to=mask(phone))
 
 
 # ---------- 2. Business rules live in code, not in the LLM ----------
@@ -115,7 +151,7 @@ TOOLS = [
             },
             "required": ["crop", "quantity_tonnes", "asking_price", "min_price"],
         },
-    }, 
+    },
     {
         "name": "search_listings",
         "description": "Find available listings for a crop. Returns the 3 cheapest.",
@@ -224,10 +260,6 @@ def system_prompt(s: dict) -> str:
 
 
 # ---------- 4. WebSocket: the ConversationRelay loop ----------
-async def send_text(ws: WebSocket, token: str, last: bool):
-    await ws.send_text(json.dumps({"type": "text", "token": token, "last": last}))
-
-
 GEMINI_TOOLS = [
     types.Tool(
         function_declarations=[
@@ -243,38 +275,90 @@ def gen_config(s: dict) -> types.GenerateContentConfig:
         tools=GEMINI_TOOLS,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         max_output_tokens=1024,
-        # TODO: set the lowest thinking level the model allows; thinking adds latency on a phone call.
+        thinking_config=types.ThinkingConfig(thinking_level="LOW"),  # default "high" is too slow for a phone call
     )
 
 
-async def respond(ws: WebSocket, s: dict, user_text: str):
+async def send_text(ws: WebSocket, token: str, last: bool):
+    await ws.send_text(json.dumps({"type": "text", "token": token, "last": last}))
+
+
+async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn: int):
+    sid = s["call_sid"]
     s["history"].append(types.Content(role="user", parts=[types.Part(text=user_text)]))
+    first_sent, rounds, tools_used, chars = False, 0, [], 0
     while True:
+        rounds += 1
+        t_req = time.perf_counter()
+        first_part_ms = ttft_ms = None
+        usage = None
         parts = []
         stream = await gemini.aio.models.generate_content_stream(
             model=MODEL, contents=s["history"], config=gen_config(s)
         )
+        connect_ms = ms(t_req)  # request sent and response headers received
         async for chunk in stream:
+            usage = chunk.usage_metadata or usage
             if not chunk.candidates or not chunk.candidates[0].content:
                 continue
             for p in chunk.candidates[0].content.parts or []:
-                parts.append(p)  # keep parts as received (Gemini 3 needs thought signatures echoed back)
+                parts.append(p)  # keep parts as received (Gemini 3+ needs thought signatures echoed back)
+                if first_part_ms is None:
+                    first_part_ms = ms(t_req)
                 if p.text and not p.thought:
+                    if ttft_ms is None:
+                        ttft_ms = ms(t_req)
+                    if not first_sent:
+                        first_sent = True
+                        ev("first_token", call_sid=sid, turn=turn, ms_since_prompt=ms(t_prompt))
+                        s["first_token_ms"].append(ms(t_prompt))
+                    chars += len(p.text)
                     await send_text(ws, p.text, False)
+        calls = [p.function_call for p in parts if p.function_call]
+        ev(
+            "llm_round", call_sid=sid, turn=turn, round=rounds, model=MODEL,
+            connect_ms=connect_ms, first_part_ms=first_part_ms, ttft_ms=ttft_ms, total_ms=ms(t_req),
+            prompt_tokens=getattr(usage, "prompt_token_count", None),
+            output_tokens=getattr(usage, "candidates_token_count", None),
+            thought_tokens=getattr(usage, "thoughts_token_count", None),
+            tool_calls=len(calls),
+        )
         if not parts:
             break
         s["history"].append(types.Content(role="model", parts=parts))
-        calls = [p.function_call for p in parts if p.function_call]
         if not calls:
             break
         responses = []
         for fc in calls:
+            t_tool = time.perf_counter()
             out = await run_tool(s, fc.name, dict(fc.args or {}))
+            tools_used.append(fc.name)
+            ev("tool", call_sid=sid, turn=turn, name=fc.name, ms=ms(t_tool), ok=out.get("ok"))
             responses.append(
                 types.Part(function_response=types.FunctionResponse(id=fc.id, name=fc.name, response={"result": out}))
             )
         s["history"].append(types.Content(role="user", parts=responses))
     await send_text(ws, "", True)
+    s["t_last_done"] = time.perf_counter()
+    ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=chars)
+
+
+async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float):
+    s["turn"] += 1
+    turn = s["turn"]
+    s["t_turn"] = t_prompt
+    try:
+        await _respond(ws, s, user_text, t_prompt, turn)
+    except asyncio.CancelledError:  # caller interrupted or hung up
+        ev("turn_cancelled", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt))
+        raise
+    except Exception as e:
+        ev("turn_error", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt), error=repr(e)[:300])
+        try:
+            await send_text(ws, "Sorry, I'm having a problem right now. Please call back in a few minutes.", True)
+            await ws.send_text(json.dumps({"type": "end"}))
+        except Exception:
+            pass
 
 
 def trim_last_assistant(s: dict, spoken: str):
@@ -299,20 +383,58 @@ async def ws_endpoint(ws: WebSocket):
                 s = {
                     "phone": msg["to"] if oid else msg["from"],  # outbound: farmer is the "to"
                     "order_id": int(oid) if oid else None,
+                    "call_sid": msg.get("callSid"),
                     "history": [],
                     "task": None,
+                    "turn": 0,
+                    "t_start": time.perf_counter(),
+                    "t_turn": None,
+                    "t_last_done": None,
+                    "first_token_ms": [],
                 }
-                s["task"] = asyncio.create_task(respond(ws, s, "(The call just connected. Greet the caller.)"))
+                fields = {}
+                if oid and ORDERS[s["order_id"]].get("t_created"):
+                    # API accepted the call -> WebSocket connected: ringing + answer + Twilio connect time
+                    fields["ring_to_connect_ms"] = ms(ORDERS[s["order_id"]]["t_created"])
+                ev(
+                    "call_setup", call_sid=s["call_sid"], direction="outbound" if oid else "inbound",
+                    caller=mask(s["phone"]), **fields,
+                )
+                s["task"] = asyncio.create_task(
+                    respond(ws, s, "(The call just connected. Greet the caller.)", time.perf_counter())
+                )
             elif kind == "prompt" and s:
+                t = time.perf_counter()
+                gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
+                # gap = agent finished -> caller's next transcript arrived. Includes the caller listening,
+                # speaking and Twilio's speech-to-text, so it is not pure network latency.
+                ev(
+                    "prompt", call_sid=s["call_sid"], turn=s["turn"] + 1, chars=len(msg.get("voicePrompt", "")),
+                    lang=msg.get("lang"), gap_since_agent_done_ms=gap,
+                )
                 if s["task"] and not s["task"].done():
                     s["task"].cancel()
-                s["task"] = asyncio.create_task(respond(ws, s, msg["voicePrompt"]))
+                s["task"] = asyncio.create_task(respond(ws, s, msg["voicePrompt"], t))
             elif kind == "interrupt" and s:
+                ev(
+                    "interrupt", call_sid=s["call_sid"], turn=s["turn"],
+                    after_turn_start_ms=ms(s["t_turn"]) if s["t_turn"] else None,
+                    spoken_chars=len(msg.get("utteranceUntilInterrupt", "")),
+                )
                 if s["task"] and not s["task"].done():
                     s["task"].cancel()
                 trim_last_assistant(s, msg.get("utteranceUntilInterrupt", ""))
             elif kind == "error":
-                print("ConversationRelay error:", msg)
+                ev("relay_error", call_sid=s["call_sid"] if s else None, detail=msg)
     except WebSocketDisconnect:
-        if s and s["task"]:
-            s["task"].cancel()
+        pass
+    finally:
+        if s:
+            if s["task"]:
+                s["task"].cancel()
+            ft = s["first_token_ms"]
+            ev(
+                "call_end", call_sid=s["call_sid"], duration_s=round(time.perf_counter() - s["t_start"], 1),
+                turns=s["turn"], first_token_p50_ms=round(statistics.median(ft)) if ft else None,
+                first_token_max_ms=max(ft) if ft else None,
+            )

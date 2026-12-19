@@ -11,3 +11,5 @@ wheels/
 
 # Environment Variables
 .env
+
+vox_events.jsonl
