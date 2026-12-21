@@ -13,3 +13,6 @@ wheels/
 .env
 
 vox_events.jsonl
+vox.db
+vox.db-wal
+vox.db-shm

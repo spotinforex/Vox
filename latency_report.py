@@ -24,14 +24,18 @@ for line in open(path, encoding="utf-8"):
     elif ev == "create_thread":
         series["backboard create_thread"].append(e["ms"])
     elif ev == "twilio_calls_create":
-        series["twilio calls.create"].append(e["ms"])
+        series["twilio calls.create (farmer)"].append(e["ms"]) 
+    elif ev == "buyer_callback_create":
+        series["twilio calls.create (buyer)"].append(e["ms"])
+    elif ev == "buyer_sms_sent":
+        series["twilio messages.create (buyer SMS)"].append(e["ms"])
     elif ev == "call_setup" and "ring_to_connect_ms" in e:
         series["outbound ring_to_connect (includes answer time)"].append(e["ring_to_connect_ms"])
     elif ev == "prompt" and e.get("gap_since_agent_done_ms") is not None:
         series["caller gap (agent done -> next transcript)"].append(e["gap_since_agent_done_ms"])
     elif ev == "turn_done":
         series["turn total"].append(e["total_ms"])
-    elif ev in ("turn_error", "twilio_calls_create_error", "relay_error"):
+    elif ev in ("turn_error", "twilio_calls_create_error", "buyer_callback_error", "buyer_sms_error", "relay_error"):
         errors += 1
 
 

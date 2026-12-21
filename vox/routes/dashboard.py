@@ -1,0 +1,85 @@
+"""Read-only operator dashboard and health check routes."""
+from __future__ import annotations
+
+import time
+
+from fastapi import APIRouter
+from fastapi.responses import FileResponse, JSONResponse
+
+from vox import config
+from vox.logging_utils import mask
+
+router = APIRouter()
+
+
+def _serialize_listing(l: dict) -> dict:
+    return {
+        "id": l["id"],
+        "crop": l["crop"],
+        "farmer_name": l.get("farmer_name") or "Unknown",
+        "farmer_phone": mask(l.get("phone")),
+        "location": l["location"],
+        "quantity_tonnes": l["quantity_tonnes"],
+        "asking_price": l["asking_price"],
+        "min_price": l["min_price"],
+        "status": l["status"],
+        "updated_at": l["updated_at"],
+    }
+
+
+def _serialize_order(o: dict) -> dict:
+    return {
+        "id": o["id"],
+        "listing_id": o["listing_id"],
+        "crop": o["crop"],
+        "location": o.get("listing_location") or "",
+        "farmer_name": o.get("farmer_name") or "Unknown",
+        "farmer_phone": mask(o.get("farmer_phone")),
+        "buyer_name": o.get("buyer_name") or "Unknown",
+        "buyer_phone": mask(o.get("buyer_phone")),
+        "quantity_tonnes": o["quantity_tonnes"],
+        "offer": o["offer"],
+        "buyer_max": o["buyer_max"],
+        "final_price": o["final_price"],
+        "rounds": o["rounds"],
+        "status": o["status"],
+        "escalation_reason": o["escalation_reason"],
+        "escalated_at": o["escalated_at"],
+        "history": o.get("history") or [],
+        "farmer_attempts": o["farmer_attempts"],
+        "farmer_last_status": o["farmer_last_status"],
+        "buyer_attempts": o["buyer_attempts"],
+        "buyer_last_status": o["buyer_last_status"],
+        "buyer_notify_status": o["buyer_notify_status"],
+        "buyer_sms_body": o["buyer_sms_body"],
+        "created_at": o["created_at"],
+        "updated_at": o["updated_at"],
+    }
+
+
+@router.get("/api/dashboard")
+async def api_dashboard():
+    listings = [_serialize_listing(l) for l in config.store.list_all_listings()]
+    orders = [_serialize_order(o) for o in config.store.list_all_orders()]
+    escalations = [o for o in orders if o["status"] in ("escalated", "callback_failed")]
+    summary = {
+        "registered_users": config.store.count_users(),
+        "total_listings": len(listings),
+        "active_listings": sum(1 for l in listings if l["status"] == "active"),
+        "total_orders": len(orders),
+        "confirmed_orders": sum(1 for o in orders if o["status"] == "confirmed"),
+        "active_orders": sum(1 for o in orders if o["status"] in ("pending", "calling", "negotiating")),
+        "escalated_orders": len(escalations),
+        "updated_at": round(time.time(), 3),
+    }
+    return JSONResponse({"summary": summary, "escalations": escalations, "orders": orders, "listings": listings})
+
+
+@router.get("/dashboard")
+async def dashboard():
+    return FileResponse(config.DASHBOARD_HTML, media_type="text/html; charset=utf-8")
+
+
+@router.get("/")
+async def root():
+    return {"message": "Server working", "dashboard": "/dashboard"}

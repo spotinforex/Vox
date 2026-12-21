@@ -1,0 +1,246 @@
+"""LLM tool schemas and execution handlers."""
+from __future__ import annotations
+
+from typing import Any
+
+from vox import config
+from vox.domain.haggle import haggle
+from vox.services.tasks import spawn_bg
+from vox.services.telephony import call_farmer, trigger_buyer_notification
+
+TOOLS = [
+    {
+        "name": "register_caller",
+        "description": "Save a new caller's profile ONLY after they gave consent and confirmed the read-back with a clear yes.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "location": {"type": "string"},
+                "role": {"type": "string", "enum": ["seller", "buyer"]},
+            },
+            "required": ["name", "location", "role"],
+        },
+    },
+    {
+        "name": "create_listing",
+        "description": "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "crop": {"type": "string"},
+                "quantity_tonnes": {"type": "number"},
+                "asking_price": {"type": "number"},
+                "min_price": {"type": "number"},
+            },
+            "required": ["crop", "quantity_tonnes", "asking_price", "min_price"],
+        },
+    },
+    {
+        "name": "update_listing",
+        "description": "Update price or quantity on an existing listing owned by the calling seller, ONLY after reading back and getting a clear yes.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "listing_id": {"type": "integer"},
+                "quantity_tonnes": {"type": "number"},
+                "asking_price": {"type": "number"},
+                "min_price": {"type": "number"},
+            },
+            "required": ["listing_id"],
+        },
+    },
+    {
+        "name": "search_listings",
+        "description": "Find up to 3 cheapest active listings for a crop that meet the buyer's requested quantity. Never exposes min_price.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "crop": {"type": "string"},
+                "quantity_tonnes": {"type": "number"},
+            },
+            "required": ["crop"],
+        },
+    },
+    {
+        "name": "place_order",
+        "description": "Place a buyer's order ONLY after reading back listing, quantity, offer price, and max price and getting a clear yes. Triggers an outbound call to the farmer.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "listing_id": {"type": "integer"},
+                "quantity_tonnes": {"type": "number"},
+                "offer_price": {"type": "number"},
+                "max_price": {"type": "number"},
+            },
+            "required": ["listing_id", "quantity_tonnes", "offer_price", "max_price"],
+        },
+    },
+    {
+        "name": "farmer_price",
+        "description": "Farmer callback only: report the price per tonne the farmer just stated (or the offered price if the farmer accepted it). Returns accept, counter, or escalate.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"price": {"type": "number"}},
+            "required": ["price"],
+        },
+    },
+]
+
+# Backboard takes OpenAI-style tool definitions
+BB_TOOLS = [
+    {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+    for t in TOOLS
+]
+
+
+def _pos_float(val: Any) -> float | None:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+async def run_tool(s: dict, name: str, a: dict) -> dict:
+    phone = s["phone"]
+    a = a if isinstance(a, dict) else {}
+
+    if name == "register_caller":
+        cname = str(a.get("name", "")).strip()
+        loc = str(a.get("location", "")).strip()
+        role = str(a.get("role", "")).strip().lower()
+        if not cname or not loc or role not in ("seller", "buyer"):
+            return {"ok": False, "reason": "name, location, and role (seller or buyer) are required"}
+        user = config.store.upsert_user(phone, cname, loc, role)
+        return {"ok": True, "user": {"name": user["name"], "location": user["location"], "role": user["role"]}}
+
+    if name == "create_listing":
+        user = config.store.get_user(phone)
+        if not user:
+            return {"ok": False, "reason": "caller not registered"}
+        crop = str(a.get("crop", "")).strip()
+        qty = _pos_float(a.get("quantity_tonnes"))
+        ask = _pos_float(a.get("asking_price"))
+        min_p = _pos_float(a.get("min_price"))
+        if not crop or qty is None or ask is None or min_p is None:
+            return {"ok": False, "reason": "crop, positive quantity_tonnes, asking_price, and min_price are required"}
+        if min_p > ask:
+            return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
+        listing = config.store.create_listing(phone, crop, user["location"], qty, ask, min_p)
+        return {"ok": True, "listing_id": listing["id"]}
+
+    if name == "update_listing":
+        user = config.store.get_user(phone)
+        if not user:
+            return {"ok": False, "reason": "caller not registered"}
+        try:
+            lid = int(a["listing_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid listing_id is required"}
+        listing = config.store.get_listing(lid)
+        if not listing:
+            return {"ok": False, "reason": "listing not found"}
+        if listing["phone"] != phone:
+            return {"ok": False, "reason": "you can only update your own listings"}
+
+        qty = listing["quantity_tonnes"]
+        ask = listing["asking_price"]
+        min_p = listing["min_price"]
+        if a.get("quantity_tonnes") is not None:
+            try:
+                q_val = float(a["quantity_tonnes"])
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "quantity_tonnes must be a number"}
+            if q_val < 0:
+                return {"ok": False, "reason": "quantity_tonnes cannot be negative"}
+            qty = q_val
+        if a.get("asking_price") is not None:
+            p_val = _pos_float(a["asking_price"])
+            if p_val is None:
+                return {"ok": False, "reason": "asking_price must be positive"}
+            ask = p_val
+        if a.get("min_price") is not None:
+            m_val = _pos_float(a["min_price"])
+            if m_val is None:
+                return {"ok": False, "reason": "min_price must be positive"}
+            min_p = m_val
+        if min_p > ask:
+            return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
+
+        updated = config.store.update_listing(lid, quantity_tonnes=qty, asking_price=ask, min_price=min_p)
+        return {
+            "ok": True,
+            "listing_id": lid,
+            "crop": updated["crop"],
+            "quantity_tonnes": updated["quantity_tonnes"],
+            "asking_price": updated["asking_price"],
+            "status": updated["status"],
+        }
+
+    if name == "search_listings":
+        crop = str(a.get("crop", "")).strip()
+        if not crop:
+            return {"ok": False, "reason": "crop is required"}
+        req_qty = _pos_float(a.get("quantity_tonnes")) if a.get("quantity_tonnes") is not None else None
+        hits, total_crop_hits = config.store.search_listings(crop, req_qty, limit=3)
+        resp: dict[str, Any] = {
+            # Never expose min_price or farmer phone number to buyers.
+            "results": [
+                {
+                    "listing_id": l["id"],
+                    "farmer": l.get("farmer_name") or "Farmer",
+                    "location": l["location"],
+                    "quantity_tonnes": l["quantity_tonnes"],
+                    "asking_price": l["asking_price"],
+                }
+                for l in hits
+            ]
+        }
+        if not hits and total_crop_hits > 0 and req_qty:
+            resp["note"] = "Listings exist for that crop, but none have enough quantity."
+        return resp
+
+    if name == "place_order":
+        user = config.store.get_user(phone)
+        if not user:
+            return {"ok": False, "reason": "caller not registered"}
+        try:
+            lid = int(a["listing_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid listing_id is required"}
+        listing = config.store.get_listing(lid)
+        if not listing or listing["status"] != "active":
+            return {"ok": False, "reason": "listing not available"}
+        qty = _pos_float(a.get("quantity_tonnes"))
+        offer = _pos_float(a.get("offer_price"))
+        max_price = _pos_float(a.get("max_price"))
+        if qty is None or offer is None or max_price is None:
+            return {"ok": False, "reason": "quantity_tonnes, offer_price, and max_price must be positive numbers"}
+        if qty > listing["quantity_tonnes"]:
+            return {
+                "ok": False,
+                "reason": f"only {listing['quantity_tonnes']} tonnes available on this listing",
+            }
+        if offer > max_price:
+            return {"ok": False, "reason": "offer_price cannot exceed max_price"}
+        if max_price < listing["min_price"]:
+            # Never reveal the seller's min_price.
+            return {"ok": False, "reason": "no deal is possible at that price"}
+
+        order = config.store.create_order(lid, phone, qty, offer, max_price)
+        spawn_bg(call_farmer(order["id"], attempt=1))
+        return {"ok": True, "order_id": order["id"], "status": "calling_farmer"}
+
+    if name == "farmer_price":
+        if not s.get("order_id") or s.get("purpose") != "farmer_offer":
+            return {"ok": False, "reason": "farmer_price can only be used on an outbound farmer callback"}
+        order = config.store.get_order(s["order_id"])
+        if not order:
+            return {"ok": False, "reason": "order not found"}
+        result = haggle(order, a.get("price"))
+        if result.get("action") in ("accept", "escalate"):
+            trigger_buyer_notification(order["id"])
+        return result
+
+    return {"ok": False, "reason": "unknown tool"}

@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vox Operator Dashboard (Read-Only)</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #dfe5ec;
+      --text: #13202c;
+      --muted: #5a6b7c;
+      --accent: #0f766e;
+      --accent-soft: #e6f4f1;
+      --warn: #b45309;
+      --warn-soft: #fef3c7;
+      --danger: #b91c1c;
+      --danger-soft: #fee2e2;
+      --danger-border: #fecaca;
+      --info: #1d4ed8;
+      --info-soft: #dbeafe;
+      --neutral-soft: #eef2f6;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 4px 12px rgba(16, 24, 40, 0.04);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      font-size: 14px;
+    }
+
+    .shell {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #16a34a;
+      box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
+    }
+
+    .dot.paused {
+      background: #94a3b8;
+      box-shadow: none;
+    }
+
+    .dot.error {
+      background: var(--danger);
+      box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.18);
+    }
+
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button:hover { background: var(--surface-alt); }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .kpi.alert {
+      border-color: var(--danger-border);
+      background: linear-gradient(180deg, #fff5f5 0%, #ffffff 100%);
+    }
+
+    .kpi-label {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 700;
+      margin-top: 4px;
+      letter-spacing: -0.02em;
+    }
+
+    .kpi-sub {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 2px;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      margin-bottom: 18px;
+    }
+
+    .panel.escalation-panel {
+      border-color: var(--danger-border);
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-alt);
+    }
+
+    .escalation-panel .panel-head {
+      background: #fff5f5;
+      border-bottom-color: var(--danger-border);
+    }
+
+    .panel-title {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .count-chip {
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--neutral-soft);
+      color: var(--text);
+    }
+
+    .count-chip.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+
+    .grid-main {
+      display: grid;
+      grid-template-columns: 1.45fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th {
+      text-align: left;
+      padding: 10px 12px;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      background: #fafbfd;
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 11px 12px;
+      border-bottom: 1px solid #edf1f5;
+      vertical-align: top;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .mono { font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .strong { font-weight: 600; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: capitalize;
+      white-space: nowrap;
+    }
+
+    .b-confirmed, .b-active, .b-delivered { background: var(--accent-soft); color: var(--accent); }
+    .b-calling, .b-negotiating, .b-pending, .b-queued { background: var(--info-soft); color: var(--info); }
+    .b-sms_sent { background: var(--warn-soft); color: var(--warn); }
+    .b-escalated, .b-callback_failed, .b-sms_failed { background: var(--danger-soft); color: var(--danger); }
+    .b-sold_out, .b-none { background: var(--neutral-soft); color: var(--muted); }
+
+    .esc-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 12px;
+      padding: 14px 16px;
+    }
+
+    .esc-card {
+      border: 1px solid var(--danger-border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: #fffafa;
+    }
+
+    .esc-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .esc-reason {
+      font-size: 12.5px;
+      color: #7f1d1d;
+      margin: 6px 0 8px;
+    }
+
+    .trail {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+
+    .step-chip {
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--neutral-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .empty {
+      padding: 22px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .table-wrap { overflow-x: auto; }
+
+    @media (max-width: 1100px) {
+      .grid-main { grid-template-columns: 1fr; }
+      .kpis { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <div class="logo">V</div>
+        <div>
+          <h1>Vox Operator Dashboard</h1>
+          <div class="subtitle">Read-only view for live demo &amp; judges · Listings, Orders, and Escalation Queue</div>
+        </div>
+      </div>
+      <div class="controls">
+        <span class="pill"><span id="statusDot" class="dot"></span><span id="statusText">Live (auto-refresh 4s)</span></span>
+        <span class="pill" id="lastUpdated">Loading…</span>
+        <button id="togglePollBtn" type="button">Pause</button>
+        <button id="refreshBtn" type="button">Refresh now</button>
+      </div>
+    </header>
+
+    <section class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">Active Listings</div>
+        <div class="kpi-value mono" id="kpiActiveListings">0</div>
+        <div class="kpi-sub" id="kpiTotalListings">0 total listings</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Total Orders</div>
+        <div class="kpi-value mono" id="kpiTotalOrders">0</div>
+        <div class="kpi-sub" id="kpiActiveOrders">0 in progress</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Confirmed Deals</div>
+        <div class="kpi-value mono" id="kpiConfirmed">0</div>
+        <div class="kpi-sub">Agreed via haggle rules</div>
+      </div>
+      <div class="kpi" id="kpiEscCard">
+        <div class="kpi-label">Escalation Queue</div>
+        <div class="kpi-value mono" id="kpiEscalated">0</div>
+        <div class="kpi-sub">Needs human follow-up</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Registered Callers</div>
+        <div class="kpi-value mono" id="kpiUsers">0</div>
+        <div class="kpi-sub">Buyers &amp; sellers saved</div>
+      </div>
+    </section>
+
+    <section class="panel escalation-panel">
+      <div class="panel-head">
+        <div class="panel-title">Escalation Queue <span class="count-chip danger" id="escCountChip">0</span></div>
+        <div class="muted">Orders unresolved after 3 rounds or unreachable farmer callbacks</div>
+      </div>
+      <div id="escalationsBody"><div class="empty">No escalations waiting for follow-up.</div></div>
+    </section>
+
+    <div class="grid-main">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Orders &amp; Status <span class="count-chip" id="ordersCountChip">0</span></div>
+          <div class="muted">Latest orders with deterministic negotiation history</div>
+        </div>
+        <div class="table-wrap" id="ordersBody"><div class="empty">No orders placed yet.</div></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Listings <span class="count-chip" id="listingsCountChip">0</span></div>
+          <div class="muted">Operator view (includes seller min price)</div>
+        </div>
+        <div class="table-wrap" id="listingsBody"><div class="empty">No listings created yet.</div></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const esc = (v) => String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+    const naira = (v) => {
+      if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+      return "₦" + Math.round(Number(v)).toLocaleString("en-NG");
+    };
+
+    const fmtQty = (v) => {
+      if (v === null || v === undefined) return "—";
+      const n = Number(v);
+      return Number.isInteger(n) ? `${n}t` : `${n.toFixed(1)}t`;
+    };
+
+    const fmtTime = (ts) => {
+      if (!ts) return "—";
+      return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    };
+
+    const labelStatus = (s) => String(s || "unknown").replace(/_/g, " ");
+
+    const badge = (status) => `<span class="badge b-${esc(status)}">${esc(labelStatus(status))}</span>`;
+
+    const notifyLabel = (o) => {
+      const s = o.buyer_notify_status || "none";
+      const tries = o.buyer_attempts ? ` (${o.buyer_attempts} try${o.buyer_attempts === 1 ? "" : "s"})` : "";
+      if (s === "none") return `<span class="muted">Pending</span>`;
+      if (s === "sms_sent") return `${badge(s)}<div class="muted">Fallback SMS${esc(tries)}</div>`;
+      if (s === "delivered") return `${badge(s)}<div class="muted">Answered${esc(tries)}</div>`;
+      return `${badge(s)}<div class="muted">${esc(o.buyer_last_status || "")}${esc(tries)}</div>`;
+    };
+
+    const renderTrail = (history) => {
+      if (!Array.isArray(history) || !history.length) return `<span class="muted">No rounds yet</span>`;
+      return `<div class="trail">${history.map((h) => {
+        const out = h.response_price != null ? ` → ${naira(h.response_price)}` : "";
+        return `<span class="step-chip mono">R${esc(h.round)}: farmer ${naira(h.farmer_price)} (${esc(h.action)}${esc(out)})</span>`;
+      }).join("")}</div>`;
+    };
+
+    function render(data) {
+      const sum = data.summary || {};
+      document.getElementById("kpiActiveListings").textContent = sum.active_listings ?? 0;
+      document.getElementById("kpiTotalListings").textContent = `${sum.total_listings ?? 0} total listings`;
+      document.getElementById("kpiTotalOrders").textContent = sum.total_orders ?? 0;
+      document.getElementById("kpiActiveOrders").textContent = `${sum.active_orders ?? 0} in progress`;
+      document.getElementById("kpiConfirmed").textContent = sum.confirmed_orders ?? 0;
+      document.getElementById("kpiEscalated").textContent = sum.escalated_orders ?? 0;
+      document.getElementById("kpiUsers").textContent = sum.registered_users ?? 0;
+      document.getElementById("kpiEscCard").classList.toggle("alert", (sum.escalated_orders ?? 0) > 0);
+
+      document.getElementById("escCountChip").textContent = (data.escalations || []).length;
+      document.getElementById("ordersCountChip").textContent = (data.orders || []).length;
+      document.getElementById("listingsCountChip").textContent = (data.listings || []).length;
+      document.getElementById("lastUpdated").textContent = `Updated ${fmtTime(sum.updated_at)}`;
+
+      // Escalation queue
+      const escBody = document.getElementById("escalationsBody");
+      const escalations = data.escalations || [];
+      if (!escalations.length) {
+        escBody.innerHTML = `<div class="empty">No escalations waiting for human follow-up.</div>`;
+      } else {
+        escBody.innerHTML = `<div class="esc-list">${escalations.map((o) => `
+          <article class="esc-card">
+            <div class="esc-card-top">
+              <div class="strong">Order #${esc(o.id)} · ${esc(o.crop)} (${fmtQty(o.quantity_tonnes)})</div>
+              ${badge(o.status)}
+            </div>
+            <div class="muted">
+              Buyer: ${esc(o.buyer_name)} (${esc(o.buyer_phone)}) · Farmer: ${esc(o.farmer_name)} (${esc(o.farmer_phone)})
+            </div>
+            <div class="esc-reason">${esc(o.escalation_reason || "Flagged for operator review.")}</div>
+            <div class="mono muted">
+              Buyer max: <strong>${naira(o.buyer_max)}/t</strong> · Rounds: <strong>${esc(o.rounds)}</strong> · Notify: <strong>${esc(labelStatus(o.buyer_notify_status))}</strong>
+            </div>
+            ${renderTrail(o.history)}
+          </article>
+        `).join("")}</div>`;
+      }
+
+      // Orders table
+      const ordersBody = document.getElementById("ordersBody");
+      const orders = data.orders || [];
+      if (!orders.length) {
+        ordersBody.innerHTML = `<div class="empty">No orders placed yet.</div>`;
+      } else {
+        ordersBody.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Parties</th>
+                <th>Prices (/t)</th>
+                <th>Status &amp; Rounds</th>
+                <th>Buyer Callback</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${orders.map((o) => `
+                <tr>
+                  <td>
+                    <div class="strong mono">#${esc(o.id)} · ${esc(o.crop)}</div>
+                    <div class="muted">${fmtQty(o.quantity_tonnes)} · L#${esc(o.listing_id)}</div>
+                  </td>
+                  <td>
+                    <div><span class="muted">B:</span> ${esc(o.buyer_name)} <span class="muted">(${esc(o.buyer_phone)})</span></div>
+                    <div><span class="muted">F:</span> ${esc(o.farmer_name)} <span class="muted">(${esc(o.farmer_phone)})</span></div>
+                  </td>
+                  <td class="mono">
+                    <div>Offer: <strong>${naira(o.offer)}</strong></div>
+                    <div class="muted">Max: ${naira(o.buyer_max)}</div>
+                    ${o.final_price != null ? `<div style="color:var(--accent);font-weight:700">Final: ${naira(o.final_price)}</div>` : ""}
+                  </td>
+                  <td>
+                    <div>${badge(o.status)} <span class="muted mono">${esc(o.rounds)}/3 rounds</span></div>
+                    ${renderTrail(o.history)}
+                  </td>
+                  <td>${notifyLabel(o)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>`;
+      }
+
+      // Listings table
+      const listingsBody = document.getElementById("listingsBody");
+      const listings = data.listings || [];
+      if (!listings.length) {
+        listingsBody.innerHTML = `<div class="empty">No listings created yet.</div>`;
+      } else {
+        listingsBody.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>Listing</th>
+                <th>Farmer</th>
+                <th>Qty</th>
+                <th>Ask / Min (/t)</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${listings.map((l) => `
+                <tr>
+                  <td>
+                    <div class="strong mono">#${esc(l.id)} · ${esc(l.crop)}</div>
+                    <div class="muted">${esc(l.location)}</div>
+                  </td>
+                  <td>
+                    <div>${esc(l.farmer_name)}</div>
+                    <div class="muted">${esc(l.farmer_phone)}</div>
+                  </td>
+                  <td class="mono strong">${fmtQty(l.quantity_tonnes)}</td>
+                  <td class="mono">
+                    <div>${naira(l.asking_price)}</div>
+                    <div class="muted">min ${naira(l.min_price)}</div>
+                  </td>
+                  <td>${badge(l.status)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>`;
+      }
+    }
+
+    let polling = true;
+    let timer = null;
+
+    async function refresh() {
+      const dot = document.getElementById("statusDot");
+      const txt = document.getElementById("statusText");
+      try {
+        const res = await fetch("/api/dashboard", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        render(data);
+        dot.className = polling ? "dot" : "dot paused";
+        txt.textContent = polling ? "Live (auto-refresh 4s)" : "Paused";
+      } catch (err) {
+        dot.className = "dot error";
+        txt.textContent = "Connection issue";
+      }
+    }
+
+    function schedule() {
+      clearInterval(timer);
+      if (polling) timer = setInterval(refresh, 4000);
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", refresh);
+    document.getElementById("togglePollBtn").addEventListener("click", (e) => {
+      polling = !polling;
+      e.target.textContent = polling ? "Pause" : "Resume";
+      schedule();
+      refresh();
+    });
+
+    refresh();
+    schedule();
+  </script>
+</body>
+</html>
