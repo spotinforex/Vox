@@ -1,0 +1,67 @@
+-- Vox PostgreSQL / Supabase schema
+-- Run this in the Supabase SQL Editor (or let PostgresStore auto-create it on startup).
+-- Numeric Unix epoch timestamps (DOUBLE PRECISION) match the operator dashboard JSON format.
+
+CREATE TABLE IF NOT EXISTS users (
+    phone TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    location TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('seller', 'buyer')),
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS listings (
+    id BIGSERIAL PRIMARY KEY,
+    phone TEXT NOT NULL REFERENCES users(phone) ON UPDATE CASCADE,
+    crop TEXT NOT NULL,
+    location TEXT NOT NULL,
+    quantity_tonnes DOUBLE PRECISION NOT NULL CHECK (quantity_tonnes >= 0),
+    asking_price DOUBLE PRECISION NOT NULL CHECK (asking_price > 0),
+    min_price DOUBLE PRECISION NOT NULL CHECK (min_price > 0),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'sold_out')),
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_listings_phone ON listings (phone);
+CREATE INDEX IF NOT EXISTS idx_listings_active_price ON listings (status, asking_price);
+CREATE INDEX IF NOT EXISTS idx_listings_crop_lower ON listings (LOWER(crop));
+
+CREATE TABLE IF NOT EXISTS orders (
+    id BIGSERIAL PRIMARY KEY,
+    listing_id BIGINT NOT NULL REFERENCES listings(id) ON UPDATE CASCADE,
+    buyer_phone TEXT NOT NULL,
+    quantity_tonnes DOUBLE PRECISION NOT NULL CHECK (quantity_tonnes > 0),
+    offer DOUBLE PRECISION NOT NULL CHECK (offer > 0),
+    buyer_max DOUBLE PRECISION NOT NULL CHECK (buyer_max > 0),
+    final_price DOUBLE PRECISION,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    escalation_reason TEXT,
+    escalated_at DOUBLE PRECISION,
+    history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    farmer_attempts INTEGER NOT NULL DEFAULT 0,
+    farmer_call_sid TEXT,
+    farmer_last_status TEXT,
+    farmer_answered BOOLEAN NOT NULL DEFAULT FALSE,
+    buyer_attempts INTEGER NOT NULL DEFAULT 0,
+    buyer_call_sid TEXT,
+    buyer_last_status TEXT,
+    buyer_answered BOOLEAN NOT NULL DEFAULT FALSE,
+    buyer_notify_status TEXT NOT NULL DEFAULT 'none',
+    buyer_sms_body TEXT,
+    t_created_mono DOUBLE PRECISION,
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_buyer_phone ON orders (buyer_phone);
+CREATE INDEX IF NOT EXISTS idx_orders_listing_id ON orders (listing_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
+
+-- Lock down Supabase PostgREST public access (anon/authenticated roles).
+-- The FastAPI server connects via DATABASE_URL (server-side Postgres role), which bypasses RLS.
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE listings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;

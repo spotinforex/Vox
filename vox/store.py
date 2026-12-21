@@ -358,3 +358,18 @@ class Store:
                 """
             ).fetchall()
             return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
+
+
+def create_store(database_url: str | None = None, db_path: str | None = None, backend: str = "auto"):
+    """Create PostgresStore when DATABASE_URL is configured; otherwise fall back to local SQLite."""
+    mode = (backend or "auto").strip().lower()
+    if mode not in ("auto", "postgres", "sqlite"):
+        raise RuntimeError(f"Unsupported VOX_DB_BACKEND: {backend!r} (use auto, postgres, or sqlite)")
+    if mode == "postgres" and not database_url:
+        raise RuntimeError("VOX_DB_BACKEND=postgres requires DATABASE_URL to be set")
+    if mode != "sqlite" and database_url:
+        from vox.postgres_store import PostgresStore
+
+        return PostgresStore(database_url)
+    return Store(db_path)
+

@@ -8,7 +8,7 @@ from backboard import BackboardClient
 from dotenv import load_dotenv
 from twilio.rest import Client
 
-from vox.store import Store
+from vox.store import create_store
 
 load_dotenv(override=True)  # the .env file wins over stale shell variables
 
@@ -30,6 +30,8 @@ PROVIDER = os.getenv("VOX_LLM_PROVIDER", "openai")
 MODEL = os.getenv("VOX_MODEL", "gpt-4o-mini")
 LANGUAGE = os.getenv("VOX_LANGUAGE", "en-US")  # try en-NG; see ConversationRelay voice docs
 LOG_FILE = os.getenv("VOX_LOG_FILE", "vox_events.jsonl")
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL")
+DB_BACKEND = os.getenv("VOX_DB_BACKEND", "auto")  # auto | postgres | sqlite
 DB_PATH = os.getenv("VOX_DB_PATH", "vox.db")
 STREAM = os.getenv("VOX_STREAM", "1") == "1"
 VOICE = os.getenv("Eleven_labs_voice_id")
@@ -44,5 +46,5 @@ DASHBOARD_HTML = STATIC_DIR / "dashboard.html"
 
 twilio = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 bb = BackboardClient(api_key=BACKBOARD_API_KEY, timeout=20)
-store = Store(DB_PATH)
+store = create_store(database_url=DATABASE_URL, db_path=DB_PATH, backend=DB_BACKEND)
 ASSISTANT_ID: str | None = None
