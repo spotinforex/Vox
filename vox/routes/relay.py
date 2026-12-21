@@ -1,0 +1,318 @@
+"""WebSocket ConversationRelay loop powered by Backboard (streaming or non-streaming)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import statistics
+import time
+
+from backboard import BackboardAPIError, ToolCall
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from vox import config
+from vox.domain.prompts import call_context
+from vox.domain.tools import run_tool
+from vox.logging_utils import ev, mask, ms
+from vox.services.tasks import spawn_bg, t_created_mono
+
+router = APIRouter()
+
+
+async def send_text(ws: WebSocket, token: str, last: bool) -> None:
+    await ws.send_text(json.dumps({"type": "text", "token": token, "last": last}))
+
+
+def msg_field(resp, key: str):
+    return resp.messages[-1].get(key) if resp.messages else None
+
+
+async def emit(ws: WebSocket, s: dict, tok: str, state: dict, t_prompt: float, turn: int) -> None:
+    """Send one piece of reply text to Twilio and record time-to-first-word."""
+    if not state["first_sent"]:
+        state["first_sent"] = True
+        first_ms = ms(t_prompt)
+        s["first_token_ms"].append(first_ms)
+        ev("first_token", call_sid=s["call_sid"], turn=turn, ms_since_prompt=first_ms)
+    state["chars"] += len(tok)
+    await send_text(ws, tok, False)
+
+
+def extract_tool_calls(e: dict) -> list:
+    """Backboard's streaming tool-call event shape is undocumented, so look in the usual places."""
+    raw = e.get("tool_calls")
+    if not raw and isinstance(e.get("message"), dict):
+        raw = e["message"].get("tool_calls")
+    if not raw:
+        for m in e.get("messages") or []:
+            if isinstance(m, dict) and m.get("tool_calls"):
+                raw = m["tool_calls"]
+    calls = []
+    for tc in raw if isinstance(raw, list) else []:
+        try:
+            calls.append(ToolCall.model_validate(tc))
+        except Exception:
+            ev("tool_call_parse_error", sample=str(tc)[:300])
+    return calls
+
+
+async def consume_stream(ws: WebSocket, s: dict, events, state: dict, t_prompt: float, turn: int, t_req: float):
+    """Forward text deltas to Twilio as they arrive. Returns (tool_calls, ttft_ms, usage)."""
+    calls, usage, seen, ttft = [], {}, set(), None
+    try:
+        async for e in events:
+            if not isinstance(e, dict):
+                continue
+            if e.get("run_id"):
+                s["pending_run"] = e["run_id"]
+            for k in ("input_tokens", "output_tokens"):
+                if e.get(k) is not None:
+                    usage[k] = e[k]
+            et = e.get("type")
+            if et == "content_streaming":
+                tok = e.get("content") or ""
+                if tok:
+                    if ttft is None:
+                        ttft = ms(t_req)
+                    await emit(ws, s, tok, state, t_prompt, turn)
+                continue
+            # Only collect tool calls when Backboard is actually waiting for tool output.
+            # Completed run_ended events echo historical tool_calls, which caused duplicate submits & replays.
+            is_action_event = et == "tool_submit_required" or (
+                et == "run_ended" and str(e.get("status", "")).upper() == "REQUIRES_ACTION"
+            )
+            found = extract_tool_calls(e) if is_action_event else []
+            if found:
+                calls = found
+            if et not in seen and et != "reasoning_streaming":
+                seen.add(et)  # discovery log: shows the real event shapes on your first tool turn
+                ev(
+                    "stream_event",
+                    call_sid=s["call_sid"],
+                    turn=turn,
+                    type=et,
+                    keys=sorted(e)[:15],
+                    has_tool_calls=bool(found),
+                )
+    except BackboardAPIError as err:
+        # The SDK raises when a run ends in a non-completed state, which a tool-call stop can look like.
+        if not (calls and "requires_action" in str(err).lower()):
+            raise
+        ev("stream_ended_requires_action", call_sid=s["call_sid"], turn=turn)
+    return calls, ttft, usage
+
+
+async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn: int) -> None:
+    sid = s["call_sid"]
+    if s["pending_run"]:  # a previous turn was cancelled mid-run (cancel_run is idempotent)
+        t0 = time.perf_counter()
+        try:
+            await config.bb.cancel_run(s["thread_id"], s["pending_run"])
+            ev("cancel_run", call_sid=sid, turn=turn, ms=ms(t0))
+        except Exception as e:
+            ev("cancel_run_error", call_sid=sid, turn=turn, ms=ms(t0), error=repr(e)[:300])
+        s["pending_run"] = None
+    if not s["thread_id"]:
+        t0 = time.perf_counter()
+        thread = await config.bb.create_thread(config.ASSISTANT_ID)
+        s["thread_id"] = str(thread.thread_id)
+        ev("create_thread", call_sid=sid, ms=ms(t0))
+        user_text = f"{call_context(s)}\n\n{user_text}"
+    if s["heard"] is not None:
+        user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
+        s["heard"] = None
+
+    state = {"first_sent": False, "chars": 0}
+    rounds, tools_used, outputs, submitted_ids = 0, [], None, set()
+    while True:
+        rounds += 1
+        t_req = time.perf_counter()
+        tid = s["thread_id"]
+        if config.STREAM:
+            if outputs is None:
+                events = await config.bb.add_message(
+                    thread_id=tid,
+                    content=user_text,
+                    llm_provider=config.PROVIDER,
+                    model_name=config.MODEL,
+                    stream=True,
+                )
+            else:
+                events = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=True)
+            calls, ttft, usage = await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+        else:
+            if outputs is None:
+                resp = await config.bb.add_message(
+                    thread_id=tid,
+                    content=user_text,
+                    llm_provider=config.PROVIDER,
+                    model_name=config.MODEL,
+                    stream=False,
+                )
+            else:
+                resp = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=False)
+            calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
+            if calls and resp.run_id:
+                s["pending_run"] = resp.run_id
+            usage = {"input_tokens": msg_field(resp, "input_tokens"), "output_tokens": msg_field(resp, "output_tokens")}
+            ttft = None
+            if resp.content:
+                await emit(ws, s, resp.content, state, t_prompt, turn)
+        ev(
+            "llm_round",
+            call_sid=sid,
+            turn=turn,
+            round=rounds,
+            provider=config.PROVIDER,
+            model=config.MODEL,
+            stream=config.STREAM,
+            ttft_ms=ttft,
+            total_ms=ms(t_req),
+            tool_calls=len(calls),
+            **usage,
+        )
+        # Guard against duplicate tool_call_id replays across rounds in the same turn.
+        calls = [tc for tc in calls if tc.id not in submitted_ids]
+        if not calls or rounds > config.MAX_TOOL_ROUNDS:
+            if not calls:
+                s["pending_run"] = None  # run finished normally
+            break
+        outputs = []
+        for tc in calls:
+            submitted_ids.add(tc.id)
+            t_tool = time.perf_counter()
+            out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
+            tools_used.append(tc.function.name)
+            ev("tool", call_sid=sid, turn=turn, name=tc.function.name, ms=ms(t_tool), ok=out.get("ok"))
+            outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
+
+    if state["chars"] == 0:
+        s["mishear_count"] += 1
+        if s["mishear_count"] >= 2:
+            fallback = "Sorry, I still couldn't catch that. Let's move on."
+            s["mishear_count"] = 0
+        else:
+            fallback = "Sorry, I did not catch that. Could you say it again?"
+        await emit(ws, s, fallback, state, t_prompt, turn)
+        ev("empty_reply", call_sid=sid, turn=turn, mishear_count=s["mishear_count"])
+    else:
+        s["mishear_count"] = 0
+    await send_text(ws, "", True)
+    s["t_last_done"] = time.perf_counter()
+    ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=state["chars"])
+
+
+async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float) -> None:
+    s["turn"] += 1
+    turn = s["turn"]
+    s["t_turn"] = t_prompt
+    try:
+        await _respond(ws, s, user_text, t_prompt, turn)
+    except asyncio.CancelledError:  # caller sent a new prompt or hung up
+        ev("turn_cancelled", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt))
+        raise
+    except Exception as e:
+        ev("turn_error", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt), error=repr(e)[:300])
+        try:
+            await send_text(ws, "Sorry, I'm having a problem right now. Please call back in a few minutes.", True)
+            await ws.send_text(json.dumps({"type": "end"}))
+        except Exception:
+            pass
+
+
+@router.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    s = None
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                ev("relay_error", call_sid=s["call_sid"] if s else None, detail="invalid JSON from relay")
+                continue
+            kind = msg.get("type")
+            if kind == "setup":
+                cp = msg.get("customParameters") or {}
+                oid = cp.get("order_id")
+                purpose = cp.get("purpose") or ("farmer_offer" if oid else "inbound")
+                s = {
+                    "phone": msg.get("to") if oid else msg.get("from"),  # outbound: recipient is the "to"
+                    "order_id": int(oid) if oid else None,
+                    "purpose": purpose,
+                    "call_sid": msg.get("callSid"),
+                    "thread_id": None,
+                    "pending_run": None,
+                    "heard": None,
+                    "task": None,
+                    "turn": 0,
+                    "mishear_count": 0,
+                    "t_start": time.perf_counter(),
+                    "t_turn": None,
+                    "t_last_done": None,
+                    "first_token_ms": [],
+                }
+                fields = {}
+                if oid:
+                    if purpose == "farmer_offer":
+                        config.store.update_order(s["order_id"], farmer_answered=True)
+                        if s["order_id"] in t_created_mono:
+                            fields["ring_to_connect_ms"] = ms(t_created_mono.pop(s["order_id"]))
+                    elif purpose == "buyer_result":
+                        config.store.update_order(s["order_id"], buyer_answered=True, buyer_notify_status="delivered")
+                ev(
+                    "call_setup",
+                    call_sid=s["call_sid"],
+                    direction="outbound" if oid else "inbound",
+                    purpose=purpose,
+                    caller=mask(s["phone"]),
+                    **fields,
+                )
+                s["task"] = spawn_bg(
+                    respond(ws, s, "(The call just connected. Greet the caller.)", time.perf_counter())
+                )
+            elif kind == "prompt" and s:
+                t = time.perf_counter()
+                gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
+                # gap = agent finished -> caller's next transcript arrived. Includes the caller listening,
+                # speaking and Twilio's speech-to-text, so it is not pure network latency.
+                ev(
+                    "prompt",
+                    call_sid=s["call_sid"],
+                    turn=s["turn"] + 1,
+                    chars=len(msg.get("voicePrompt", "")),
+                    lang=msg.get("lang"),
+                    gap_since_agent_done_ms=gap,
+                )
+                if s["task"] and not s["task"].done():
+                    s["task"].cancel()
+                s["task"] = spawn_bg(respond(ws, s, msg.get("voicePrompt", ""), t))
+            elif kind == "interrupt" and s:
+                spoken = msg.get("utteranceUntilInterrupt", "")
+                ev(
+                    "interrupt",
+                    call_sid=s["call_sid"],
+                    turn=s["turn"],
+                    after_turn_start_ms=ms(s["t_turn"]) if s["t_turn"] else None,
+                    spoken_chars=len(spoken),
+                )
+                if s["task"] and not s["task"].done():
+                    s["task"].cancel()
+                s["heard"] = spoken  # Backboard keeps the history server-side, so tell the model on the next turn
+            elif kind == "error":
+                ev("relay_error", call_sid=s["call_sid"] if s else None, detail=msg)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if s:
+            if s["task"]:
+                s["task"].cancel()
+            ft = s["first_token_ms"]
+            ev(
+                "call_end",
+                call_sid=s["call_sid"],
+                duration_s=round(time.perf_counter() - s["t_start"], 1),
+                turns=s["turn"],
+                first_token_p50_ms=round(statistics.median(ft)) if ft else None,
+                first_token_max_ms=max(ft) if ft else None,
+            )

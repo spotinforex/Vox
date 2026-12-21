@@ -1,0 +1,360 @@
+"""Lightweight SQLite store for Vox users, listings, and orders (stdlib only)."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any
+
+
+class Store:
+    def __init__(self, path: str | None = None):
+        self.path = path or os.getenv("VOX_DB_PATH", "vox.db")
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    phone TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('seller', 'buyer')),
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS listings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phone TEXT NOT NULL,
+                    crop TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    quantity_tonnes REAL NOT NULL,
+                    asking_price REAL NOT NULL,
+                    min_price REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (phone) REFERENCES users(phone)
+                );
+
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    listing_id INTEGER NOT NULL,
+                    buyer_phone TEXT NOT NULL,
+                    quantity_tonnes REAL NOT NULL,
+                    offer REAL NOT NULL,
+                    buyer_max REAL NOT NULL,
+                    final_price REAL,
+                    rounds INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    escalation_reason TEXT,
+                    escalated_at REAL,
+                    history_json TEXT NOT NULL DEFAULT '[]',
+                    farmer_attempts INTEGER NOT NULL DEFAULT 0,
+                    farmer_call_sid TEXT,
+                    farmer_last_status TEXT,
+                    farmer_answered INTEGER NOT NULL DEFAULT 0,
+                    buyer_attempts INTEGER NOT NULL DEFAULT 0,
+                    buyer_call_sid TEXT,
+                    buyer_last_status TEXT,
+                    buyer_answered INTEGER NOT NULL DEFAULT 0,
+                    buyer_notify_status TEXT NOT NULL DEFAULT 'none',
+                    buyer_sms_body TEXT,
+                    t_created_mono REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY (listing_id) REFERENCES listings(id)
+                );
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---------- Users ----------
+    def get_user(self, phone: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
+            return dict(row) if row else None
+
+    def upsert_user(self, phone: str, name: str, location: str, role: str) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO users (phone, name, location, role, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(phone) DO UPDATE SET
+                    name = excluded.name,
+                    location = excluded.location,
+                    role = excluded.role,
+                    updated_at = excluded.updated_at
+                """,
+                (phone, name.strip(), location.strip(), role, now, now),
+            )
+        return self.get_user(phone)  # type: ignore[return-value]
+
+    def count_users(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            return int(row["n"]) if row else 0
+
+    # ---------- Listings ----------
+    def create_listing(
+        self,
+        phone: str,
+        crop: str,
+        location: str,
+        quantity_tonnes: float,
+        asking_price: float,
+        min_price: float,
+    ) -> dict[str, Any]:
+        now = time.time()
+        status = "active" if quantity_tonnes > 0 else "sold_out"
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO listings
+                    (phone, crop, location, quantity_tonnes, asking_price, min_price, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (phone, crop.strip(), location.strip(), quantity_tonnes, asking_price, min_price, status, now, now),
+            )
+            lid = int(cur.lastrowid)
+        return self.get_listing(lid)  # type: ignore[return-value]
+
+    def get_listing(self, listing_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT l.*, u.name AS farmer_name
+                FROM listings l
+                LEFT JOIN users u ON u.phone = l.phone
+                WHERE l.id = ?
+                """,
+                (listing_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_listing(
+        self,
+        listing_id: int,
+        *,
+        quantity_tonnes: float | None = None,
+        asking_price: float | None = None,
+        min_price: float | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        current = self.get_listing(listing_id)
+        if not current:
+            return None
+        new_qty = current["quantity_tonnes"] if quantity_tonnes is None else quantity_tonnes
+        new_ask = current["asking_price"] if asking_price is None else asking_price
+        new_min = current["min_price"] if min_price is None else min_price
+        if status is None:
+            new_status = "sold_out" if new_qty <= 0 else "active"
+        else:
+            new_status = status
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE listings
+                SET quantity_tonnes = ?, asking_price = ?, min_price = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_qty, new_ask, new_min, new_status, now, listing_id),
+            )
+        return self.get_listing(listing_id)
+
+    def get_listings_by_phone(self, phone: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT l.*, u.name AS farmer_name
+                FROM listings l
+                LEFT JOIN users u ON u.phone = l.phone
+                WHERE l.phone = ?
+                ORDER BY l.updated_at DESC, l.id DESC
+                """,
+                (phone,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def search_listings(
+        self, crop: str, quantity_tonnes: float | None = None, limit: int = 3
+    ) -> tuple[list[dict[str, Any]], int]:
+        needle = f"%{crop.strip().lower()}%"
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT l.*, u.name AS farmer_name
+                FROM listings l
+                LEFT JOIN users u ON u.phone = l.phone
+                WHERE l.status = 'active' AND l.quantity_tonnes > 0 AND LOWER(l.crop) LIKE ?
+                ORDER BY l.asking_price ASC, l.id ASC
+                """,
+                (needle,),
+            ).fetchall()
+        all_crop_hits = [dict(r) for r in rows]
+        if quantity_tonnes is not None and quantity_tonnes > 0:
+            enough = [r for r in all_crop_hits if r["quantity_tonnes"] >= quantity_tonnes]
+            return enough[:limit], len(all_crop_hits)
+        return all_crop_hits[:limit], len(all_crop_hits)
+
+    def list_all_listings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT l.*, u.name AS farmer_name
+                FROM listings l
+                LEFT JOIN users u ON u.phone = l.phone
+                ORDER BY CASE WHEN l.status = 'active' THEN 0 ELSE 1 END, l.updated_at DESC, l.id DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Orders ----------
+    @staticmethod
+    def _decode_order(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["history"] = json.loads(d.pop("history_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            d["history"] = []
+        d["farmer_answered"] = bool(d.get("farmer_answered"))
+        d["buyer_answered"] = bool(d.get("buyer_answered"))
+        return d
+
+    def create_order(
+        self,
+        listing_id: int,
+        buyer_phone: str,
+        quantity_tonnes: float,
+        offer: float,
+        buyer_max: float,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO orders
+                    (listing_id, buyer_phone, quantity_tonnes, offer, buyer_max, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (listing_id, buyer_phone, quantity_tonnes, offer, buyer_max, now, now),
+            )
+            oid = int(cur.lastrowid)
+        return self.get_order(oid)  # type: ignore[return-value]
+
+    def get_order(self, order_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT o.*,
+                       l.crop, l.location AS listing_location, l.phone AS farmer_phone,
+                       l.asking_price, l.min_price,
+                       fu.name AS farmer_name,
+                       bu.name AS buyer_name, bu.location AS buyer_location
+                FROM orders o
+                JOIN listings l ON l.id = o.listing_id
+                LEFT JOIN users fu ON fu.phone = l.phone
+                LEFT JOIN users bu ON bu.phone = o.buyer_phone
+                WHERE o.id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+            return self._decode_order(row)
+
+    _ORDER_COLUMNS = {
+        "offer",
+        "buyer_max",
+        "final_price",
+        "rounds",
+        "status",
+        "escalation_reason",
+        "escalated_at",
+        "history",
+        "farmer_attempts",
+        "farmer_call_sid",
+        "farmer_last_status",
+        "farmer_answered",
+        "buyer_attempts",
+        "buyer_call_sid",
+        "buyer_last_status",
+        "buyer_answered",
+        "buyer_notify_status",
+        "buyer_sms_body",
+        "t_created_mono",
+    }
+
+    def update_order(self, order_id: int, **fields: Any) -> dict[str, Any] | None:
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in self._ORDER_COLUMNS:
+                raise ValueError(f"Invalid order field: {k}")
+            if k == "history":
+                updates["history_json"] = json.dumps(v)
+            elif k in ("farmer_answered", "buyer_answered"):
+                updates[k] = 1 if v else 0
+            else:
+                updates[k] = v
+        if not updates:
+            return self.get_order(order_id)
+        updates["updated_at"] = time.time()
+        cols = ", ".join(f"{k} = ?" for k in updates)
+        params = list(updates.values()) + [order_id]
+        with self._lock, self._conn:
+            self._conn.execute(f"UPDATE orders SET {cols} WHERE id = ?", params)
+        return self.get_order(order_id)
+
+    def get_orders_by_buyer(self, buyer_phone: str, limit: int = 5) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT o.*,
+                       l.crop, l.location AS listing_location, l.phone AS farmer_phone,
+                       l.asking_price, l.min_price,
+                       fu.name AS farmer_name,
+                       bu.name AS buyer_name, bu.location AS buyer_location
+                FROM orders o
+                JOIN listings l ON l.id = o.listing_id
+                LEFT JOIN users fu ON fu.phone = l.phone
+                LEFT JOIN users bu ON bu.phone = o.buyer_phone
+                WHERE o.buyer_phone = ?
+                ORDER BY o.updated_at DESC, o.id DESC
+                LIMIT ?
+                """,
+                (buyer_phone, limit),
+            ).fetchall()
+            return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
+
+    def list_all_orders(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT o.*,
+                       l.crop, l.location AS listing_location, l.phone AS farmer_phone,
+                       l.asking_price, l.min_price,
+                       fu.name AS farmer_name,
+                       bu.name AS buyer_name, bu.location AS buyer_location
+                FROM orders o
+                JOIN listings l ON l.id = o.listing_id
+                LEFT JOIN users fu ON fu.phone = l.phone
+                LEFT JOIN users bu ON bu.phone = o.buyer_phone
+                ORDER BY o.updated_at DESC, o.id DESC
+                """
+            ).fetchall()
+            return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
