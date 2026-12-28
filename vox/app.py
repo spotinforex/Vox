@@ -1,29 +1,19 @@
 """FastAPI application assembly and lifespan startup/shutdown hooks."""
 from __future__ import annotations
 
-import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from vox import config
-from vox.domain.prompts import BASE_PROMPT
-from vox.domain.tools import BB_TOOLS
-from vox.logging_utils import ev, ms
 from vox.routes import dashboard, relay, voice
+from vox.services.assistant import ensure_assistant
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Create (or update) the Backboard assistant once at startup; each call gets its own thread."""
-    t0 = time.perf_counter()
-    existing = await config.bb.list_assistants(name="Vox", limit=1)
-    if existing:
-        a = await config.bb.update_assistant(existing[0].assistant_id, system_prompt=BASE_PROMPT, tools=BB_TOOLS)
-    else:
-        a = await config.bb.create_assistant(name="Vox", system_prompt=BASE_PROMPT, tools=BB_TOOLS)
-    config.ASSISTANT_ID = str(a.assistant_id)
-    ev("assistant_ready", assistant_id=config.ASSISTANT_ID, reused=bool(existing), ms=ms(t0))
+    """Ensure the Backboard assistant is ready with retries; never abort app startup on transient errors."""
+    await ensure_assistant()
     yield
     await config.bb.aclose()
     config.store.close()

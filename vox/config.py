@@ -40,6 +40,8 @@ VOICE = os.getenv("Eleven_labs_voice_id")
 MAX_TOOL_ROUNDS = 4
 MAX_CALL_ATTEMPTS = 3  # 1 initial call + 2 retries
 RETRY_BACKOFF_BASE_S = float(os.getenv("VOX_RETRY_BACKOFF_S", "2.0"))
+STARTUP_RETRIES = max(1, int(os.getenv("VOX_STARTUP_RETRIES", "5")))
+STARTUP_RETRY_BASE_S = float(os.getenv("VOX_STARTUP_RETRY_BASE_S", "1.5"))
 NO_ANSWER_STATUSES = {"no-answer", "busy", "failed", "canceled"}
 
 STATIC_DIR = Path(__file__).with_name("static")

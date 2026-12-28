@@ -13,6 +13,7 @@ from vox import config
 from vox.domain.prompts import build_greeting, call_context
 from vox.domain.tools import run_tool
 from vox.logging_utils import ev, mask, ms
+from vox.services.assistant import ensure_assistant
 from vox.services.tasks import spawn_bg, t_created_mono
 
 router = APIRouter()
@@ -112,6 +113,10 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
             ev("cancel_run_error", call_sid=sid, turn=turn, ms=ms(t0), error=repr(e)[:300])
         s["pending_run"] = None
     if not s["thread_id"]:
+        if not config.ASSISTANT_ID:
+            ready = await ensure_assistant(max_attempts=2, base_s=0.5)
+            if not ready:
+                raise RuntimeError("LLM assistant is temporarily unavailable")
         t0 = time.perf_counter()
         thread = await config.bb.create_thread(config.ASSISTANT_ID)
         s["thread_id"] = str(thread.thread_id)

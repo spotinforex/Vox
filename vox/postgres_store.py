@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -12,6 +14,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "supabase" / "schema.sql"
+_log = logging.getLogger("vox.db")
 
 _ORDER_COLUMNS = {
     "offer",
@@ -39,15 +42,65 @@ _ORDER_COLUMNS = {
 class PostgresStore:
     """Thread-safe Postgres/Supabase persistence compatible with Supavisor pooler (port 6543)."""
 
-    def __init__(self, database_url: str, *, auto_init: bool = True, ssl_root_cert: str | None = None):
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        auto_init: bool = True,
+        ssl_root_cert: str | None = None,
+        startup_retries: int | None = None,
+        retry_base_s: float | None = None,
+    ):
         if not database_url:
             raise ValueError("DATABASE_URL is required for PostgresStore")
         self.database_url = database_url
         self.ssl_root_cert = ssl_root_cert
+        self.auto_init = auto_init
         self._lock = threading.RLock()
-        self._conn = self._connect()
-        if auto_init:
-            self._init_schema()
+        self._conn: psycopg.Connection[Any] | None = None
+        self._schema_ready = not auto_init
+
+        retries = max(1, startup_retries if startup_retries is not None else int(os.getenv("VOX_STARTUP_RETRIES", "5")))
+        base_s = retry_base_s if retry_base_s is not None else float(os.getenv("VOX_STARTUP_RETRY_BASE_S", "1.5"))
+
+        for attempt in range(1, retries + 1):
+            t0 = time.perf_counter()
+            try:
+                conn = self._connect()
+                if auto_init:
+                    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+                    with conn.transaction():
+                        conn.execute(sql)
+                    self._schema_ready = True
+                self._conn = conn
+                _log.warning(
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "event": "db_ready",
+                            "attempt": attempt,
+                            "ms": round((time.perf_counter() - t0) * 1000),
+                        }
+                    )
+                )
+                return
+            except Exception as err:
+                delay = min(10.0, base_s * (2 ** (attempt - 1)))
+                _log.warning(
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "event": "db_startup_retry" if attempt < retries else "db_startup_deferred",
+                            "attempt": attempt,
+                            "max_attempts": retries,
+                            "delay_s": delay if attempt < retries else 0,
+                            "error": repr(err)[:300],
+                        }
+                    )
+                )
+                if attempt < retries:
+                    time.sleep(delay)
+        # Do not crash startup; queries will reconnect and initialize schema lazily once DB is reachable.
 
     def _connect_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
@@ -69,8 +122,13 @@ class PostgresStore:
         return psycopg.connect(self.database_url, **self._connect_kwargs())
 
     def _ensure_conn(self) -> psycopg.Connection[Any]:
-        if self._conn.closed or self._conn.broken:
+        if self._conn is None or self._conn.closed or self._conn.broken:
             self._conn = self._connect()
+        if not self._schema_ready:
+            sql = SCHEMA_PATH.read_text(encoding="utf-8")
+            with self._conn.transaction():
+                self._conn.execute(sql)
+            self._schema_ready = True
         return self._conn
 
     def _run(self, fn):
@@ -84,12 +142,13 @@ class PostgresStore:
                         return fn(conn)
                 except (psycopg.OperationalError, psycopg.InterfaceError) as err:
                     last_err = err
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
+                    if self._conn is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
                     if attempt == 0:
-                        self._conn = self._connect()
                         continue
                     raise
             assert last_err is not None
@@ -98,13 +157,16 @@ class PostgresStore:
     def _init_schema(self) -> None:
         sql = SCHEMA_PATH.read_text(encoding="utf-8")
         self._run(lambda conn: conn.execute(sql))
+        self._schema_ready = True
 
     def close(self) -> None:
         with self._lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     # ---------- Users ----------
     def get_user(self, phone: str) -> dict[str, Any] | None:
