@@ -64,7 +64,12 @@ TOOLS = [
     },
     {
         "name": "place_order",
-        "description": "Place a buyer's order ONLY after reading back listing, quantity, offer price, and max price and getting a clear yes. Triggers an outbound call to the farmer.",
+        "description": (
+            "Place a buyer's order and trigger an outbound call to the seller to negotiate. "
+            "Call this ONLY after reading back listing, quantity, offer price, and max price and getting a clear yes. "
+            "offer_price and max_price may be LOWER than the listing's asking_price—do not reject low offers yourself; "
+            "let this tool check whether a deal is possible."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -199,6 +204,12 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         }
         if not hits and total_crop_hits > 0 and req_qty:
             resp["note"] = "Listings exist for that crop, but none have enough quantity."
+        elif hits:
+            resp["note"] = (
+                "Asking prices are negotiable. Do not insist on the asking price; ask the buyer for their "
+                "offer_price and max_price per tonne, read back the order, get a clear yes, and call place_order "
+                "to call the seller and negotiate."
+            )
         return resp
 
     if name == "place_order":

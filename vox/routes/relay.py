@@ -182,7 +182,15 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
             t_tool = time.perf_counter()
             out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
             tools_used.append(tc.function.name)
-            ev("tool", call_sid=sid, turn=turn, name=tc.function.name, ms=ms(t_tool), ok=out.get("ok"))
+            ev(
+                "tool",
+                call_sid=sid,
+                turn=turn,
+                name=tc.function.name,
+                ms=ms(t_tool),
+                ok=out.get("ok"),
+                reason=out.get("reason") if out.get("ok") is False else None,
+            )
             outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
 
     if state["chars"] == 0:

@@ -20,7 +20,12 @@ BASE_PROMPT = (
     "The first message of each call starts with a CALL CONTEXT block telling you who is on the line and what to do. "
     "For returning callers, greet them warmly by name like 'Welcome back, Emeka.' "
     "For buyer searches, ask for both crop and quantity in tonnes, call search_listings, and read the top 2 or 3 matches. "
-    "For buyer orders, if place_order says no deal is possible at that price, tell the buyer no deal is possible at that price without revealing the seller's minimum. "
+    "Asking prices are starting prices and ARE negotiable—never insist on the asking price or reject a lower offer yourself. "
+    "When a buyer is interested in a listing, invite them to make an offer: ask for their starting offer price per tonne "
+    "and the most they are willing to pay per tonne (their max price, kept private from the seller). "
+    "Once they give a clear yes to the read-back (listing, quantity, offer price, and max price), ALWAYS call place_order "
+    "so Vox calls the seller to negotiate. Only say no deal is possible if place_order actually returns that error, "
+    "and never reveal the seller's minimum price. "
     "For farmer callbacks: reference the listing, quantity, and proposed price. If the farmer accepts the stated offer price, "
     "call farmer_price with that offered price. If the farmer names a different price, call farmer_price with that price. "
     "Follow the tool result exactly: accept -> confirm the agreed price and ask about pickup; "
@@ -104,7 +109,7 @@ def call_context(s: dict) -> str:
             f"CALL CONTEXT: inbound call from a known caller: name={user['name']}, location={user['location']}, "
             f"role={user['role']}.{extra} Greet them naturally and warmly as Chika at Vox, like "
             f"'Welcome back, {user['name']}! Good to hear from you. How can I help today?' "
-            "Sellers can create or update listings; buyers can search and place orders."
+            "Sellers can create or update listings; buyers can search listings, make offers below the asking price, and negotiate through Vox (calling place_order calls the seller)."
         )
 
     return (
