@@ -39,10 +39,11 @@ _ORDER_COLUMNS = {
 class PostgresStore:
     """Thread-safe Postgres/Supabase persistence compatible with Supavisor pooler (port 6543)."""
 
-    def __init__(self, database_url: str, *, auto_init: bool = True):
+    def __init__(self, database_url: str, *, auto_init: bool = True, ssl_root_cert: str | None = None):
         if not database_url:
             raise ValueError("DATABASE_URL is required for PostgresStore")
         self.database_url = database_url
+        self.ssl_root_cert = ssl_root_cert
         self._lock = threading.RLock()
         self._conn = self._connect()
         if auto_init:
@@ -56,7 +57,11 @@ class PostgresStore:
             "connect_timeout": 10,
         }
         lower = self.database_url.lower()
-        if "sslmode=" not in lower and ("supabase.co" in lower or "supabase.com" in lower):
+        if self.ssl_root_cert:
+            kwargs["sslrootcert"] = self.ssl_root_cert
+            if "sslmode=" not in lower:
+                kwargs["sslmode"] = "verify-full"
+        elif "sslmode=" not in lower and ("supabase.co" in lower or "supabase.com" in lower):
             kwargs["sslmode"] = "require"
         return kwargs
 
