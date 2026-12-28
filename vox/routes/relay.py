@@ -102,6 +102,45 @@ async def consume_stream(ws: WebSocket, s: dict, events, state: dict, t_prompt: 
     return calls, ttft, usage
 
 
+LLM_TURN_RETRIES = 3
+LLM_RETRY_BASE_S = 0.4
+
+
+def _is_retryable_llm_error(err: Exception) -> bool:
+    if isinstance(err, asyncio.CancelledError):
+        return False
+    msg = repr(err).lower()
+    if any(code in msg for code in ("402", "payment required", "401", "403", "400", "invalid api key")):
+        return False
+    return isinstance(err, (BackboardAPIError, OSError, asyncio.TimeoutError)) or any(
+        tok in msg for tok in ("connection", "timeout", "502", "503", "504", "500", "temporarily unavailable")
+    )
+
+
+async def _retry_llm(op: str, sid: str | None, turn: int, fn, can_retry=None):
+    for attempt in range(1, LLM_TURN_RETRIES + 1):
+        try:
+            return await fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            allow = (can_retry() if can_retry else True) and _is_retryable_llm_error(err)
+            if not allow or attempt >= LLM_TURN_RETRIES:
+                raise
+            delay = LLM_RETRY_BASE_S * attempt
+            ev(
+                "llm_retry",
+                call_sid=sid,
+                turn=turn,
+                op=op,
+                attempt=attempt,
+                max_attempts=LLM_TURN_RETRIES,
+                delay_s=delay,
+                error=repr(err)[:300],
+            )
+            await asyncio.sleep(delay)
+
+
 async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn: int) -> None:
     sid = s["call_sid"]
     if s["pending_run"]:  # a previous turn was cancelled mid-run (cancel_run is idempotent)
@@ -118,7 +157,12 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
             if not ready:
                 raise RuntimeError("LLM assistant is temporarily unavailable")
         t0 = time.perf_counter()
-        thread = await config.bb.create_thread(config.ASSISTANT_ID)
+        thread = await _retry_llm(
+            "create_thread",
+            sid,
+            turn,
+            lambda: config.bb.create_thread(config.ASSISTANT_ID),
+        )
         s["thread_id"] = str(thread.thread_id)
         ev("create_thread", call_sid=sid, ms=ms(t0))
         ctx = call_context(s)
@@ -135,19 +179,24 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         rounds += 1
         t_req = time.perf_counter()
         tid = s["thread_id"]
-        if config.STREAM:
-            if outputs is None:
-                events = await config.bb.add_message(
-                    thread_id=tid,
-                    content=user_text,
-                    llm_provider=config.PROVIDER,
-                    model_name=config.MODEL,
-                    stream=True,
-                )
-            else:
-                events = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=True)
-            calls, ttft, usage = await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
-        else:
+        op_name = "add_message" if outputs is None else "submit_tool_outputs"
+
+        async def _call_round():
+            if config.STREAM:
+                if outputs is None:
+                    events = await config.bb.add_message(
+                        thread_id=tid,
+                        content=user_text,
+                        llm_provider=config.PROVIDER,
+                        model_name=config.MODEL,
+                        stream=True,
+                    )
+                else:
+                    events = await config.bb.submit_tool_outputs_simple(
+                        thread_id=tid, tool_outputs=outputs, stream=True
+                    )
+                return await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+
             if outputs is None:
                 resp = await config.bb.add_message(
                     thread_id=tid,
@@ -157,14 +206,27 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
                     stream=False,
                 )
             else:
-                resp = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=False)
-            calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
-            if calls and resp.run_id:
+                resp = await config.bb.submit_tool_outputs_simple(
+                    thread_id=tid, tool_outputs=outputs, stream=False
+                )
+            r_calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
+            if r_calls and resp.run_id:
                 s["pending_run"] = resp.run_id
-            usage = {"input_tokens": msg_field(resp, "input_tokens"), "output_tokens": msg_field(resp, "output_tokens")}
-            ttft = None
+            r_usage = {
+                "input_tokens": msg_field(resp, "input_tokens"),
+                "output_tokens": msg_field(resp, "output_tokens"),
+            }
             if resp.content:
                 await emit(ws, s, resp.content, state, t_prompt, turn)
+            return r_calls, None, r_usage
+
+        calls, ttft, usage = await _retry_llm(
+            op_name,
+            sid,
+            turn,
+            _call_round,
+            can_retry=lambda: not state["first_sent"],
+        )
         ev(
             "llm_round",
             call_sid=sid,
