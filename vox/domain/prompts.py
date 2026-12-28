@@ -50,6 +50,86 @@ def _last_farmer_price(order: dict) -> float | None:
     return None
 
 
+def _fmt_qty(qty: float | int) -> str:
+    n = float(qty)
+    return str(int(n)) if n.is_integer() else f"{n:g}"
+
+
+def build_greeting(s: dict) -> str:
+    """Instant, zero-LLM spoken greeting sent immediately when the WebSocket connects."""
+    oid = s.get("order_id")
+    purpose = s.get("purpose")
+
+    if oid and purpose == "buyer_counter":
+        o = config.store.get_order(oid)
+        if not o:
+            return "Hello, this is Chika calling from Vox about your order. A team member will follow up with you shortly."
+        name = o.get("buyer_name") or "there"
+        last_fp = _last_farmer_price(o)
+        price_txt = f"{fmt_naira(last_fp)} per tonne" if last_fp is not None else "a counter price"
+        return (
+            f"Hi {name}, it's Chika calling from Vox with an update on your {o['crop']} order. "
+            f"The seller came back at {price_txt}. Do you accept that, or would you like to send back a counter offer?"
+        )
+
+    if oid and purpose == "farmer_result":
+        o = config.store.get_order(oid)
+        if not o:
+            return "Hello, this is Chika calling from Vox with an update on your listing."
+        name = o.get("farmer_name") or "there"
+        if o["status"] == "confirmed":
+            price = o["final_price"] if o.get("final_price") is not None else o["offer"]
+            return (
+                f"Hi {name}, it's Chika from Vox with good news on your {o['crop']} listing. "
+                f"The buyer accepted {_fmt_qty(o['quantity_tonnes'])} tonnes at {fmt_naira(price)} per tonne."
+            )
+        return (
+            f"Hi {name}, it's Chika from Vox with an update on your {o['crop']} listing. "
+            "No agreement was reached after three rounds, so a Vox team member will follow up with you."
+        )
+
+    if oid and purpose == "buyer_result":
+        o = config.store.get_order(oid)
+        if not o:
+            return "Hello, this is Chika calling from Vox with an update on your order."
+        name = o.get("buyer_name") or "there"
+        if o["status"] == "confirmed":
+            price = o["final_price"] if o.get("final_price") is not None else o["offer"]
+            return (
+                f"Hi {name}, it's Chika from Vox with good news on your {o['crop']} order. "
+                f"The seller accepted {_fmt_qty(o['quantity_tonnes'])} tonnes at {fmt_naira(price)} per tonne."
+            )
+        if o["status"] == "callback_failed":
+            return (
+                f"Hi {name}, it's Chika from Vox about your {o['crop']} order. "
+                "We couldn't reach the seller after three tries, so a Vox team member will follow up shortly."
+            )
+        return (
+            f"Hi {name}, it's Chika from Vox about your {o['crop']} order. "
+            "No agreement was reached after three rounds, so a Vox team member will follow up with you."
+        )
+
+    if oid:
+        o = config.store.get_order(oid)
+        if not o:
+            return "Hello, this is Chika calling from Vox about a buyer offer on your listing."
+        name = o.get("farmer_name") or "there"
+        return (
+            f"Hi {name}, this is Chika calling from Vox, the farmer marketplace, about your {o['crop']} listing. "
+            f"A buyer is offering {fmt_naira(o['offer'])} per tonne for {_fmt_qty(o['quantity_tonnes'])} tonnes. "
+            "Do you accept, or what price works for you?"
+        )
+
+    user = config.store.get_user(s["phone"]) if s.get("phone") else None
+    if user:
+        return f"Welcome back, {user['name']}! It's Chika at Vox. How can I help you today?"
+
+    return (
+        "Hello, thanks for calling Vox, the marketplace connecting farmers and buyers. "
+        "I'm Chika. Could I quickly save a few details to get you set up?"
+    )
+
+
 def call_context(s: dict) -> str:
     oid = s.get("order_id")
     purpose = s.get("purpose")

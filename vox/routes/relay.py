@@ -10,7 +10,7 @@ from backboard import BackboardAPIError, ToolCall
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from vox import config
-from vox.domain.prompts import call_context
+from vox.domain.prompts import build_greeting, call_context
 from vox.domain.tools import run_tool
 from vox.logging_utils import ev, mask, ms
 from vox.services.tasks import spawn_bg, t_created_mono
@@ -116,7 +116,10 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         thread = await config.bb.create_thread(config.ASSISTANT_ID)
         s["thread_id"] = str(thread.thread_id)
         ev("create_thread", call_sid=sid, ms=ms(t0))
-        user_text = f"{call_context(s)}\n\n{user_text}"
+        ctx = call_context(s)
+        if s.get("auto_greeted"):
+            ctx += f'\n(You ALREADY opened the call by saying: "{s["auto_greeted"]}". Do NOT greet again—continue directly from the caller\'s reply below.)'
+        user_text = f"{ctx}\n\n{user_text}"
     if s["heard"] is not None:
         user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
         s["heard"] = None
@@ -255,6 +258,7 @@ async def ws_endpoint(ws: WebSocket):
                     "task": None,
                     "turn": 0,
                     "mishear_count": 0,
+                    "auto_greeted": None,
                     "t_start": time.perf_counter(),
                     "t_turn": None,
                     "t_last_done": None,
@@ -276,9 +280,11 @@ async def ws_endpoint(ws: WebSocket):
                     caller=mask(s["phone"]),
                     **fields,
                 )
-                s["task"] = spawn_bg(
-                    respond(ws, s, "(The call just connected. Greet the caller.)", time.perf_counter())
-                )
+                greeting = build_greeting(s)
+                s["auto_greeted"] = greeting
+                await send_text(ws, greeting, True)
+                s["t_last_done"] = time.perf_counter()
+                ev("auto_greeting", call_sid=s["call_sid"], purpose=purpose, chars=len(greeting))
             elif kind == "prompt" and s:
                 t = time.perf_counter()
                 gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
