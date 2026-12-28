@@ -12,3 +12,4 @@ Summarize latency logs with:  python latency_report.py
 from vox.app import app
 
 __all__ = ["app"]
+

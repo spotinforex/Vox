@@ -29,15 +29,59 @@ BASE_PROMPT = (
     "For farmer callbacks: reference the listing, quantity, and proposed price. If the farmer accepts the stated offer price, "
     "call farmer_price with that offered price. If the farmer names a different price, call farmer_price with that price. "
     "Follow the tool result exactly: accept -> confirm the agreed price and ask about pickup; "
-    "counter -> offer that exact counter price; escalate -> say no deal was reached and a Vox team member will call them. "
+    "counter -> thank the farmer and say you will take their price to the buyer and call them back shortly; "
+    "escalate -> say no deal was reached and a Vox team member will call them. "
+    "For buyer counter-offer callbacks: share the seller's latest price and ask whether the buyer accepts it or wants to send a counter price. "
+    "Then call buyer_reply with accept=true or accept=false and their counter price. Follow the result: "
+    "accept -> confirm the deal; call_farmer -> say you are calling the seller back with their new offer; "
+    "escalate -> say no deal was reached after three rounds and a Vox team member will follow up. "
     "Never offer a price the tool did not give you. "
-    "For buyer result callbacks: politely share the order outcome clearly and briefly, then offer to answer a quick question or end the call."
+    "For result callbacks (buyer or farmer): politely share the order outcome clearly and briefly, then wrap up."
 )
+
+
+def _last_farmer_price(order: dict) -> float | None:
+    for entry in reversed(order.get("history") or []):
+        if entry.get("farmer_price") is not None:
+            try:
+                return float(entry["farmer_price"])
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 def call_context(s: dict) -> str:
     oid = s.get("order_id")
     purpose = s.get("purpose")
+    if oid and purpose == "buyer_counter":
+        o = config.store.get_order(oid)
+        if not o:
+            return "CALL CONTEXT: outbound buyer counter-offer call, but the order was not found. Apologize briefly and say Vox will follow up."
+        last_fp = _last_farmer_price(o)
+        return (
+            f"CALL CONTEXT: outbound counter-offer callback to buyer {o.get('buyer_name') or 'there'} about order #{o['id']} "
+            f"for {o['quantity_tonnes']} tonnes of {o['crop']} (round {o['rounds']} of 3). "
+            f"Open warmly like 'Hi {o.get('buyer_name') or 'there'}, it's Chika calling from Vox with an update on your {o['crop']} order.' "
+            f"Tell them farmer {o.get('farmer_name') or ''} came back at {fmt_naira(last_fp)} per tonne. "
+            f"Our suggested counter-offer is {fmt_naira(o['offer'])} per tonne. "
+            "Ask if they accept the farmer's price or want to send back a counter-offer, then call buyer_reply."
+        )
+    if oid and purpose == "farmer_result":
+        o = config.store.get_order(oid)
+        if not o:
+            return "CALL CONTEXT: outbound farmer update call, but the order was not found. Apologize briefly."
+        if o["status"] == "confirmed":
+            price = o["final_price"] if o.get("final_price") is not None else o["offer"]
+            return (
+                f"CALL CONTEXT: outbound result callback to farmer {o.get('farmer_name') or 'there'} about order #{o['id']}. "
+                f"Open warmly like 'Hi {o.get('farmer_name') or 'there'}, it's Chika from Vox with good news on your {o['crop']} order.' "
+                f"The buyer accepted {o['quantity_tonnes']} tonnes at {fmt_naira(price)} per tonne. Confirm the deal and mention pickup next steps."
+            )
+        return (
+            f"CALL CONTEXT: outbound result callback to farmer {o.get('farmer_name') or 'there'} about order #{o['id']}. "
+            "Open warmly as Chika from Vox. No agreement was reached after three rounds, so the order has been escalated "
+            "and a Vox team member will follow up with them."
+        )
     if oid and purpose == "buyer_result":
         o = config.store.get_order(oid)
         if not o:
@@ -66,11 +110,13 @@ def call_context(s: dict) -> str:
         o = config.store.get_order(oid)
         if not o:
             return "CALL CONTEXT: outbound farmer callback, but the order was not found. Apologize briefly."
+        round_num = int(o.get("rounds") or 0) + 1
         return (
             f"CALL CONTEXT: outbound callback to farmer {o.get('farmer_name') or ''} regarding listing #{o['listing_id']} "
-            f"({o['crop']}, {o['listing_location']}). Open naturally like 'Hi {o.get('farmer_name') or 'there'}, "
+            f"({o['crop']}, {o['listing_location']}), round {round_num} of 3. Open naturally like 'Hi {o.get('farmer_name') or 'there'}, "
             f"this is Chika calling from Vox, the farmer marketplace, about your {o['crop']} listing.' "
-            f"A buyer wants {o['quantity_tonnes']} tonnes at {fmt_naira(o['offer'])} per tonne. Ask if they accept."
+            f"A buyer is offering {fmt_naira(o['offer'])} per tonne for {o['quantity_tonnes']} tonnes. "
+            "Ask if they accept or what price they want, then call farmer_price."
         )
 
     user = config.store.get_user(s["phone"])

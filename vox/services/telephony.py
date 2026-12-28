@@ -17,9 +17,26 @@ def build_url(path: str, **params: Any) -> str:
     return f"https://{config.PUBLIC_HOST}{path}?{qs}" if qs else f"https://{config.PUBLIC_HOST}{path}"
 
 
-def build_buyer_sms(order: dict) -> str:
+def _last_farmer_price(order: dict) -> float | None:
+    for entry in reversed(order.get("history") or []):
+        if entry.get("farmer_price") is not None:
+            try:
+                return float(entry["farmer_price"])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def build_buyer_sms(order: dict, purpose: str = "buyer_result") -> str:
     crop = order["crop"]
     qty = order["quantity_tonnes"]
+    if purpose == "buyer_counter" and order["status"] == "awaiting_buyer":
+        farmer_p = _last_farmer_price(order)
+        price_txt = f"{round(farmer_p):,} naira per tonne" if farmer_p is not None else "a counter price"
+        return (
+            f"Vox update: On order #{order['id']} ({qty:g} tonnes of {crop}), the seller countered at "
+            f"{price_txt} (round {order['rounds']}/3). Call Vox back to accept or counter."
+        )
     if order["status"] == "confirmed":
         price = order["final_price"] if order.get("final_price") is not None else order["offer"]
         return (
@@ -37,13 +54,13 @@ def build_buyer_sms(order: dict) -> str:
     )
 
 
-async def send_buyer_sms(order_id: int) -> bool:
+async def send_buyer_sms(order_id: int, purpose: str = "buyer_result") -> bool:
     order = config.store.get_order(order_id)
     if not order:
         return False
     if order["buyer_notify_status"] in ("sms_sent", "delivered"):
         return True
-    body = build_buyer_sms(order)
+    body = build_buyer_sms(order, purpose=purpose)
     t0 = time.perf_counter()
     try:
         msg = await asyncio.to_thread(
@@ -81,15 +98,24 @@ def escalate_farmer_unreachable(order_id: int, reason: str) -> None:
     trigger_buyer_notification(order_id)
 
 
-async def call_farmer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> None:
+async def call_farmer(
+    order_id: int,
+    attempt: int = 1,
+    delay_s: float = 0.0,
+    purpose: str = "farmer_offer",
+) -> None:
     if delay_s > 0:
         await asyncio.sleep(delay_s)
     order = config.store.get_order(order_id)
-    if not order or order["status"] not in ("pending", "calling"):
+    if not order:
+        return
+    if purpose == "farmer_offer" and order["status"] not in ("pending", "calling", "negotiating", "calling_farmer"):
+        return
+    if purpose == "farmer_result" and order["status"] not in ("confirmed", "escalated", "callback_failed"):
         return
     phone = order["farmer_phone"]
-    voice_url = build_url("/voice", order_id=order_id, purpose="farmer_offer")
-    status_url = build_url("/twilio/status", order_id=order_id, purpose="farmer_offer", attempt=attempt)
+    voice_url = build_url("/voice", order_id=order_id, purpose=purpose)
+    status_url = build_url("/twilio/status", order_id=order_id, purpose=purpose, attempt=attempt)
     t0 = time.perf_counter()
     try:
         call = await asyncio.to_thread(
@@ -101,17 +127,18 @@ async def call_farmer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> 
             status_callback_event=["completed"],
         )
         t_created_mono[order_id] = time.perf_counter()
-        config.store.update_order(
-            order_id,
-            status="calling",
-            farmer_attempts=attempt,
-            farmer_call_sid=getattr(call, "sid", None),
-            farmer_last_status="initiated",
-        )
+        updates: dict[str, Any] = {
+            "farmer_attempts": attempt,
+            "farmer_call_sid": getattr(call, "sid", None),
+            "farmer_last_status": "initiated",
+        }
+        if purpose == "farmer_offer":
+            updates["status"] = "calling"
+        config.store.update_order(order_id, **updates)
         ev(
             "twilio_calls_create",
             order_id=order_id,
-            purpose="farmer_offer",
+            purpose=purpose,
             attempt=attempt,
             ms=ms(t0),
             call_sid=getattr(call, "sid", None),
@@ -122,27 +149,43 @@ async def call_farmer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> 
         ev(
             "twilio_calls_create_error",
             order_id=order_id,
-            purpose="farmer_offer",
+            purpose=purpose,
             attempt=attempt,
             ms=ms(t0),
             error=repr(e)[:300],
         )
         if attempt < config.MAX_CALL_ATTEMPTS:
-            spawn_bg(call_farmer(order_id, attempt=attempt + 1, delay_s=config.RETRY_BACKOFF_BASE_S * attempt))
-        else:
+            spawn_bg(
+                call_farmer(
+                    order_id,
+                    attempt=attempt + 1,
+                    delay_s=config.RETRY_BACKOFF_BASE_S * attempt,
+                    purpose=purpose,
+                )
+            )
+        elif purpose == "farmer_offer":
             escalate_farmer_unreachable(order_id, "Farmer callback failed after 3 attempts (call API error).")
 
 
-async def call_buyer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> None:
-    """Call the buyer with the order outcome. Retries twice (3 total attempts), then sends SMS."""
+async def call_buyer(
+    order_id: int,
+    attempt: int = 1,
+    delay_s: float = 0.0,
+    purpose: str = "buyer_result",
+) -> None:
+    """Call the buyer with a counter-offer or final outcome. Retries twice (3 total), then sends SMS."""
     if delay_s > 0:
         await asyncio.sleep(delay_s)
     order = config.store.get_order(order_id)
-    if not order or order["buyer_notify_status"] in ("delivered", "sms_sent"):
+    if not order:
+        return
+    if purpose == "buyer_result" and order["buyer_notify_status"] in ("delivered", "sms_sent"):
+        return
+    if purpose == "buyer_counter" and order["status"] != "awaiting_buyer":
         return
     phone = order["buyer_phone"]
-    voice_url = build_url("/voice", order_id=order_id, purpose="buyer_result")
-    status_url = build_url("/twilio/status", order_id=order_id, purpose="buyer_result", attempt=attempt)
+    voice_url = build_url("/voice", order_id=order_id, purpose=purpose)
+    status_url = build_url("/twilio/status", order_id=order_id, purpose=purpose, attempt=attempt)
     t0 = time.perf_counter()
     try:
         call = await asyncio.to_thread(
@@ -163,6 +206,7 @@ async def call_buyer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> N
         ev(
             "buyer_callback_create",
             order_id=order_id,
+            purpose=purpose,
             attempt=attempt,
             ms=ms(t0),
             call_sid=getattr(call, "sid", None),
@@ -170,17 +214,62 @@ async def call_buyer(order_id: int, attempt: int = 1, delay_s: float = 0.0) -> N
         )
     except Exception as e:
         config.store.update_order(order_id, buyer_attempts=attempt, buyer_last_status="api_error")
-        ev("buyer_callback_error", order_id=order_id, attempt=attempt, ms=ms(t0), error=repr(e)[:300])
+        ev(
+            "buyer_callback_error",
+            order_id=order_id,
+            purpose=purpose,
+            attempt=attempt,
+            ms=ms(t0),
+            error=repr(e)[:300],
+        )
         if attempt < config.MAX_CALL_ATTEMPTS:
-            spawn_bg(call_buyer(order_id, attempt=attempt + 1, delay_s=config.RETRY_BACKOFF_BASE_S * attempt))
+            spawn_bg(
+                call_buyer(
+                    order_id,
+                    attempt=attempt + 1,
+                    delay_s=config.RETRY_BACKOFF_BASE_S * attempt,
+                    purpose=purpose,
+                )
+            )
         else:
-            await send_buyer_sms(order_id)
+            await send_buyer_sms(order_id, purpose=purpose)
 
 
-def trigger_buyer_notification(order_id: int) -> None:
-    """Idempotently start the buyer result callback once an order reaches a final state."""
+def trigger_farmer_callback(order_id: int, purpose: str = "farmer_offer") -> None:
+    """Reset per-round farmer call tracking and dial the farmer for the next round or final result."""
     order = config.store.get_order(order_id)
-    if not order or order["buyer_notify_status"] != "none":
+    if not order:
         return
-    config.store.update_order(order_id, buyer_notify_status="queued")
-    spawn_bg(call_buyer(order_id, attempt=1))
+    updates: dict[str, Any] = {
+        "farmer_attempts": 0,
+        "farmer_answered": False,
+        "farmer_call_sid": None,
+        "farmer_last_status": "queued",
+    }
+    if purpose == "farmer_offer":
+        # Any previous buyer_counter call has completed; clear notification state for the next round/result.
+        updates["buyer_notify_status"] = "none"
+    config.store.update_order(order_id, **updates)
+    spawn_bg(call_farmer(order_id, attempt=1, purpose=purpose))
+
+
+def trigger_buyer_notification(order_id: int, purpose: str = "buyer_result") -> None:
+    """Dial the buyer for a counter-offer round or final order result (resets state for new rounds)."""
+    order = config.store.get_order(order_id)
+    if not order:
+        return
+    if purpose == "buyer_result" and order["buyer_notify_status"] in ("queued", "calling", "delivered", "sms_sent"):
+        # Only skip if a final buyer_result is already queued/sent; a completed counter round should still deliver the result.
+        if order["buyer_notify_status"] == "delivered" and order["status"] in ("confirmed", "escalated", "callback_failed"):
+            return
+        if order["buyer_notify_status"] in ("queued", "calling"):
+            return
+    config.store.update_order(
+        order_id,
+        buyer_attempts=0,
+        buyer_answered=False,
+        buyer_call_sid=None,
+        buyer_last_status="queued",
+        buyer_notify_status="queued",
+    )
+    spawn_bg(call_buyer(order_id, attempt=1, purpose=purpose))

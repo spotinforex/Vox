@@ -4,9 +4,9 @@ from __future__ import annotations
 from typing import Any
 
 from vox import config
-from vox.domain.haggle import haggle
+from vox.domain.haggle import buyer_negotiate, haggle
 from vox.services.tasks import spawn_bg
-from vox.services.telephony import call_farmer, trigger_buyer_notification
+from vox.services.telephony import trigger_buyer_notification, trigger_farmer_callback
 
 TOOLS = [
     {
@@ -83,11 +83,29 @@ TOOLS = [
     },
     {
         "name": "farmer_price",
-        "description": "Farmer callback only: report the price per tonne the farmer just stated (or the offered price if the farmer accepted it). Returns accept, counter, or escalate.",
+        "description": (
+            "Farmer callback only: report the price per tonne the farmer just stated (or the offered price if the farmer accepted it). "
+            "Returns accept (deal done), counter (we will call the buyer back with this price), or escalate (after 3 rounds)."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"price": {"type": "number"}},
             "required": ["price"],
+        },
+    },
+    {
+        "name": "buyer_reply",
+        "description": (
+            "Buyer counter-offer callback only: record whether the buyer accepts the seller's last price (accept=true) "
+            "or sends back a counter price per tonne (accept=false, price=<number>). "
+            "Calling this either confirms the deal, escalates after 3 rounds, or calls the seller back for the next round."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "accept": {"type": "boolean"},
+                "price": {"type": "number"},
+            },
         },
     },
 ]
@@ -240,7 +258,7 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             return {"ok": False, "reason": "no deal is possible at that price"}
 
         order = config.store.create_order(lid, phone, qty, offer, max_price)
-        spawn_bg(call_farmer(order["id"], attempt=1))
+        trigger_farmer_callback(order["id"], purpose="farmer_offer")
         return {"ok": True, "order_id": order["id"], "status": "calling_farmer"}
 
     if name == "farmer_price":
@@ -250,8 +268,26 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not order:
             return {"ok": False, "reason": "order not found"}
         result = haggle(order, a.get("price"))
-        if result.get("action") in ("accept", "escalate"):
-            trigger_buyer_notification(order["id"])
+        action = result.get("action")
+        if action in ("accept", "escalate"):
+            trigger_buyer_notification(order["id"], purpose="buyer_result")
+        elif action == "counter":
+            trigger_buyer_notification(order["id"], purpose="buyer_counter")
+        return result
+
+    if name == "buyer_reply":
+        if not s.get("order_id") or s.get("purpose") != "buyer_counter":
+            return {"ok": False, "reason": "buyer_reply can only be used on a buyer counter-offer callback"}
+        order = config.store.get_order(s["order_id"])
+        if not order:
+            return {"ok": False, "reason": "order not found"}
+        accept = bool(a.get("accept", False))
+        result = buyer_negotiate(order, a.get("price"), accept=accept)
+        action = result.get("action")
+        if action in ("accept", "escalate"):
+            trigger_farmer_callback(order["id"], purpose="farmer_result")
+        elif action == "call_farmer":
+            trigger_farmer_callback(order["id"], purpose="farmer_offer")
         return result
 
     return {"ok": False, "reason": "unknown tool"}
