@@ -164,6 +164,19 @@ def build_greeting(s: dict) -> str:
             last_fp = _last_farmer_price(ao)
             role_on_order = ao.get("my_role") or user["role"]
             qty_txt = _fmt_qty(ao["quantity_tonnes"])
+            if role_on_order == "seller" and ao.get("status") == "callback_failed":
+                return (
+                    f"Welcome back, {user['name']}! A buyer placed an order for {qty_txt} tonnes of {ao['crop']} "
+                    f"at {fmt_naira(ao['offer'])} per tonne. We called you earlier but couldn't reach you. "
+                    "Would you like to continue that order, or buy or sell something new?"
+                )
+            if ao.get("logistics_status") in ("awaiting_farmer", "awaiting_buyer"):
+                when = " ".join(p for p in (ao.get("pickup_date") or "", ao.get("pickup_time") or "") if p) or "TBD"
+                pay = (ao.get("payment_method") or "TBD").replace("_", " ")
+                return (
+                    f"Welcome back, {user['name']}! You have a pending delivery confirmation for {qty_txt} tonnes of {ao['crop']}: "
+                    f"{when}, payment by {pay}. Would you like to continue that order, or buy or sell something new?"
+                )
             if role_on_order == "buyer" and last_fp is not None:
                 where = f"The seller came back at {fmt_naira(last_fp)} per tonne."
             else:
@@ -318,9 +331,11 @@ def call_context(s: dict) -> str:
                     "crop": ao["crop"],
                     "quantity_tonnes": ao["quantity_tonnes"],
                     "status": ao["status"],
+                    "missed_call": ao["status"] == "callback_failed",
                     "round": ao["rounds"],
                     "current_offer": ao["offer"],
                     "last_farmer_price": _last_farmer_price(ao),
+                    "logistics_status": ao.get("logistics_status"),
                     "their_role": ao.get("my_role"),
                     "waiting_on": "buyer" if ao["status"] == "awaiting_buyer" else "seller",
                 }

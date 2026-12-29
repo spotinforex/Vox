@@ -487,12 +487,16 @@ class PostgresStore:
             rows = conn.execute(
                 f"""
                 {self._ORDER_SELECT}
-                WHERE o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                WHERE (
+                    o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                    OR o.logistics_status IN ('awaiting_farmer', 'awaiting_buyer')
+                    OR (o.status = 'callback_failed' AND l.phone = %s)
+                )
                   AND (o.buyer_phone = %s OR l.phone = %s)
                 ORDER BY o.updated_at DESC, o.id DESC
                 LIMIT %s
                 """,
-                (phone, phone, limit),
+                (phone, phone, phone, limit),
             ).fetchall()
             out = []
             for r in rows:

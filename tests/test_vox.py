@@ -514,6 +514,79 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             create_store(database_url=None, backend="postgres")
 
+    async def test_seller_sms_fallback_and_missed_order_resume(self):
+        seller, buyer, lid = await self._seed_market()
+        oid = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 420000, "max_price": 460000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+
+        # Simulate seller missing farmer_offer 3 times -> callback_failed + seller SMS + buyer notification
+        for attempt in (1, 2, 3):
+            last_farmer_call = [c for c in self.calls if "purpose=farmer_offer" in c["url"]][-1]
+            res = self.client.post(
+                f"/twilio/status?order_id={oid}&purpose=farmer_offer&attempt={attempt}",
+                data={"CallStatus": "no-answer", "CallSid": last_farmer_call["sid"]},
+            )
+            self.assertEqual(res.status_code, 200)
+            await asyncio.sleep(0.05)
+
+        self.assertEqual(config.store.get_order(oid)["status"], "callback_failed")
+        seller_sms = [m for m in self.sms if m["to"] == seller["phone"]]
+        self.assertEqual(len(seller_sms), 1)
+        self.assertIn("buyer placed order", seller_sms[0]["body"].lower())
+        self.assertIn("recipient=farmer", seller_sms[0]["status_callback"])
+        self.assertTrue(any("purpose=buyer_result" in c["url"] for c in self.calls))
+
+        # /sms-status for farmer does not clobber buyer_notify_status
+        before_buyer_status = config.store.get_order(oid)["buyer_notify_status"]
+        self.assertEqual(
+            self.client.post(
+                f"/sms-status?order_id={oid}&recipient=farmer",
+                data={"MessageStatus": "undelivered", "ErrorCode": "30006"},
+            ).status_code,
+            204,
+        )
+        self.assertEqual(config.store.get_order(oid)["buyer_notify_status"], before_buyer_status)
+
+        # Seller calls back inbound -> told buyer placed an order & was unreachable, asked to continue
+        s_in = {"phone": seller["phone"], "order_id": None, "purpose": "inbound"}
+        greeting = build_greeting(s_in)
+        self.assertIn("buyer placed an order", greeting.lower())
+        self.assertIn("couldn't reach you", greeting.lower())
+        self.assertIn("continue that order", greeting.lower())
+        self.assertIn('"missed_call": true', call_context(s_in).lower())
+
+        # Resuming transitions callback_failed -> negotiating and lets farmer_price run
+        rs = await run_tool(s_in, "resume_negotiation", {"order_id": oid})
+        self.assertTrue(rs["ok"])
+        self.assertEqual(rs["status"], "negotiating")
+        self.assertEqual(rs["next_tool"], "farmer_price")
+        acc = await run_tool(s_in, "farmer_price", {"price": 420000})
+        self.assertEqual(acc["action"], "accept")
+
+        # Seller misses farmer_logistics 3 times -> SMS sent with delivery proposal
+        await run_tool(
+            buyer,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Friday", "pickup_time": "10am", "payment_method": "bank_transfer"},
+        )
+        await asyncio.sleep(0.05)
+        for attempt in (1, 2, 3):
+            last_fl = [c for c in self.calls if "purpose=farmer_logistics" in c["url"]][-1]
+            self.assertEqual(
+                self.client.post(
+                    f"/twilio/status?order_id={oid}&purpose=farmer_logistics&attempt={attempt}",
+                    data={"CallStatus": "no-answer", "CallSid": last_fl["sid"]},
+                ).status_code,
+                200,
+            )
+            await asyncio.sleep(0.05)
+        self.assertEqual(len([m for m in self.sms if m["to"] == seller["phone"]]), 2)
+        self.assertIn("delivery proposal", [m for m in self.sms if m["to"] == seller["phone"]][-1]["body"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
