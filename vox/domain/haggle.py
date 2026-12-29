@@ -283,7 +283,21 @@ def propose_logistics(
     rounds = int(order.get("logistics_rounds") or 0)
     history = list(order.get("logistics_history") or [])
 
-    if accept:
+    # Detect if the caller actually changed any proposed term (a counter-proposal, not an acceptance).
+    terms_changed = any(
+        [
+            pickup_date is not None and str(pickup_date).strip() != (order.get("pickup_date") or ""),
+            pickup_time is not None and str(pickup_time).strip() != (order.get("pickup_time") or ""),
+            pickup_location is not None and str(pickup_location).strip() != (order.get("pickup_location") or ""),
+            payment_method is not None and _norm_payment(payment_method) != order.get("payment_method"),
+        ]
+    )
+
+    # You can only accept an existing proposal when it is your turn AND you did not change the terms.
+    expected_turn = "awaiting_buyer" if actor == "buyer" else "awaiting_farmer"
+    can_accept = log_status == expected_turn and not terms_changed
+
+    if accept and can_accept:
         history.append(
             {
                 "round": max(1, rounds),

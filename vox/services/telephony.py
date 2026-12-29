@@ -100,6 +100,63 @@ async def send_buyer_sms(order_id: int, purpose: str = "buyer_result") -> bool:
     return True
 
 
+def build_farmer_sms(order: dict, purpose: str = "farmer_offer") -> str:
+    crop = order["crop"]
+    qty = order["quantity_tonnes"]
+    if purpose == "farmer_logistics":
+        when = " ".join(p for p in (order.get("pickup_date") or "TBD", order.get("pickup_time") or "") if p).strip()
+        pay = (order.get("payment_method") or "TBD").replace("_", " ")
+        return (
+            f"Vox: Delivery proposal for order #{order['id']} ({qty:g}t {crop}): "
+            f"{when}, pay {pay} (round {order.get('logistics_rounds') or 1}/3). "
+            "We tried calling 3 times. Call Vox to accept or counter."
+        )
+    if purpose == "farmer_result":
+        if order.get("status") == "confirmed":
+            price = order["final_price"] if order.get("final_price") is not None else order["offer"]
+            return (
+                f"Vox: Order #{order['id']} ({qty:g}t {crop}) CONFIRMED at NGN {round(price):,}/t. "
+                "Call Vox to arrange delivery."
+            )
+        return (
+            f"Vox: No deal reached on order #{order['id']} ({qty:g}t {crop}). "
+            "Escalated; our team will follow up."
+        )
+    return (
+        f"Vox: A buyer placed order #{order['id']} ({qty:g}t {crop}) at NGN {round(order['offer']):,}/t. "
+        "We tried calling 3 times. Call Vox back to continue."
+    )
+
+
+async def send_farmer_sms(order_id: int, purpose: str = "farmer_offer") -> bool:
+    order = config.store.get_order(order_id)
+    if not order:
+        return False
+    body = build_farmer_sms(order, purpose=purpose)
+    t0 = time.perf_counter()
+    try:
+        msg = await asyncio.to_thread(
+            config.twilio.messages.create,
+            to=order["farmer_phone"],
+            from_=getattr(config, "SMS_FROM", None) or config.TWILIO_NUMBER,
+            body=body,
+            status_callback=build_url("/sms-status", order_id=order_id, recipient="farmer"),
+        )
+    except Exception as e:
+        ev("farmer_sms_error", order_id=order_id, purpose=purpose, ms=ms(t0), error=repr(e)[:300], to=mask(order["farmer_phone"]))
+        ev("operator_alert", order_id=order_id, kind="farmer_sms_failed", purpose=purpose, detail=repr(e)[:200])
+        return False
+    ev(
+        "farmer_sms_sent",
+        order_id=order_id,
+        purpose=purpose,
+        ms=ms(t0),
+        message_sid=getattr(msg, "sid", None),
+        to=mask(order["farmer_phone"]),
+    )
+    return True
+
+
 def escalate_farmer_unreachable(order_id: int, reason: str) -> None:
     order = config.store.get_order(order_id)
     if not order or order["status"] in ("confirmed", "escalated", "callback_failed"):
@@ -111,6 +168,7 @@ def escalate_farmer_unreachable(order_id: int, reason: str) -> None:
         escalated_at=time.time(),
     )
     ev("order_escalated", order_id=order_id, status="callback_failed", reason=reason)
+    spawn_bg(send_farmer_sms(order_id, purpose="farmer_offer"))
     trigger_buyer_notification(order_id)
 
 
@@ -183,6 +241,8 @@ async def call_farmer(
             )
         elif purpose == "farmer_offer":
             escalate_farmer_unreachable(order_id, "Farmer callback failed after 3 attempts (call API error).")
+        else:
+            await send_farmer_sms(order_id, purpose=purpose)
 
 
 async def call_buyer(

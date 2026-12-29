@@ -124,7 +124,8 @@ TOOLS = [
         "name": "set_order_logistics",
         "description": (
             "Propose, counter, or confirm delivery date, time, location, and payment method on a confirmed order. "
-            "Set accept=true if the caller agrees to the latest proposal; otherwise provide the new/countered terms. "
+            "On the initial proposal (right after price is agreed), ALWAYS pass accept=false so Vox calls the other party to confirm. "
+            "Only pass accept=true on a buyer_logistics or farmer_logistics callback when the caller agrees to ALL proposed terms without changes. "
             "Vox automatically calls the other party back to confirm or haggle (up to 3 rounds, then escalates)."
         ),
         "input_schema": {
@@ -333,16 +334,49 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         order = config.store.get_order(oid)
         if not order:
             return {"ok": False, "reason": "order not found"}
-        if order["status"] not in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating"):
-            return {"ok": False, "reason": f"order is already {order['status']}"}
         is_seller = order.get("farmer_phone") == phone
         is_buyer = order.get("buyer_phone") == phone
         if not (is_seller or is_buyer):
             return {"ok": False, "reason": "you are not part of this negotiation"}
 
-        waiting_on = "buyer" if order["status"] == "awaiting_buyer" else "seller"
-        your_role = "seller" if is_seller else "buyer"
+        log_status = order.get("logistics_status") or "none"
+        can_resume_price = order["status"] in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating") or (
+            order["status"] == "callback_failed" and is_seller
+        )
+        can_resume_logistics = log_status in ("awaiting_farmer", "awaiting_buyer")
+        if not (can_resume_price or can_resume_logistics):
+            return {"ok": False, "reason": f"order is already {order['status']}"}
 
+        your_role = "seller" if is_seller else "buyer"
+        # Attach this live call session into the logistics or price negotiation loop.
+        s["order_id"] = oid
+        if can_resume_logistics:
+            waiting_on = "seller" if log_status == "awaiting_farmer" else "buyer"
+            s["purpose"] = "farmer_logistics" if is_seller else "buyer_logistics"
+            if is_seller:
+                config.store.update_order(oid, farmer_answered=True)
+            else:
+                config.store.update_order(oid, buyer_answered=True, buyer_notify_status="delivered")
+            return {
+                "ok": True,
+                "order_id": oid,
+                "crop": order["crop"],
+                "quantity_tonnes": order["quantity_tonnes"],
+                "status": order["status"],
+                "logistics_status": log_status,
+                "round": order.get("logistics_rounds") or 0,
+                "max_rounds": 3,
+                "your_role": your_role,
+                "waiting_on": waiting_on,
+                "your_turn": waiting_on == your_role,
+                "pickup_date": order.get("pickup_date"),
+                "pickup_time": order.get("pickup_time"),
+                "pickup_location": order.get("pickup_location"),
+                "payment_method": order.get("payment_method"),
+                "next_tool": "set_order_logistics" if waiting_on == your_role else None,
+            }
+
+        waiting_on = "buyer" if order["status"] == "awaiting_buyer" else "seller"
         last_fp = None
         for entry in reversed(order.get("history") or []):
             if entry.get("farmer_price") is not None:
@@ -359,11 +393,12 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             for h in (order.get("history") or [])[-3:]
         ]
 
-        # Attach this live call session into the negotiation loop.
-        s["order_id"] = oid
         if is_seller:
             s["purpose"] = "farmer_offer"
-            config.store.update_order(oid, farmer_answered=True)
+            updates: dict[str, Any] = {"farmer_answered": True}
+            if order["status"] == "callback_failed":
+                updates["status"] = "negotiating"
+            config.store.update_order(oid, **updates)
             next_tool = "farmer_price" if waiting_on == "seller" else None
         else:
             s["purpose"] = "buyer_counter"
@@ -375,7 +410,7 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             "order_id": oid,
             "crop": order["crop"],
             "quantity_tonnes": order["quantity_tonnes"],
-            "status": order["status"],
+            "status": config.store.get_order(oid)["status"],
             "round": order["rounds"],
             "max_rounds": 3,
             "your_role": your_role,
@@ -400,7 +435,13 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not (is_seller or is_buyer):
             return {"ok": False, "reason": "you are not part of this order"}
 
-        actor = "farmer" if is_seller else "buyer"
+        purpose = s.get("purpose") or ""
+        if purpose.startswith("buyer_"):
+            actor = "buyer"
+        elif purpose.startswith("farmer_"):
+            actor = "farmer"
+        else:
+            actor = "farmer" if is_seller else "buyer"
         result = propose_logistics(
             order,
             actor,

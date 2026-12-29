@@ -33,9 +33,10 @@ BASE_PROMPT = (
     "For farmer callbacks: reference the listing, quantity, and proposed price. If the farmer accepts the stated offer price, "
     "call farmer_price with that offered price. If the farmer names a different price, call farmer_price with that price. "
     "Follow the tool result exactly: accept -> confirm the agreed price, then ask about delivery/pickup date, time, location, "
-    "and payment method (cash on delivery, bank transfer, or escrow) and call set_order_logistics so Vox confirms with the other party; "
+    "and payment method (cash on delivery, bank transfer, or escrow) and call set_order_logistics with accept=false so Vox calls the other party to confirm; "
     "For delivery/payment callbacks (buyer_logistics or farmer_logistics): share the proposed date, time, location, and payment method "
-    "and ask if it works. Call set_order_logistics with accept=true if they agree, or pass their counter date/time/location/payment_method. "
+    "and ask if it works. Only pass accept=true to set_order_logistics if they agree to ALL terms without changes; "
+    "if they want a different date, time, location, or payment method, pass accept=false with their counter terms. "
     "If set_order_logistics returns call_buyer or call_farmer, tell them you will check with the other party and call back; "
     "if confirmed, confirm the final delivery plan; if escalate, say no agreement was reached after three rounds and a Vox team member will follow up. "
     "counter -> thank the farmer and say you will take their price to the buyer and call them back shortly; "
@@ -163,6 +164,19 @@ def build_greeting(s: dict) -> str:
             last_fp = _last_farmer_price(ao)
             role_on_order = ao.get("my_role") or user["role"]
             qty_txt = _fmt_qty(ao["quantity_tonnes"])
+            if role_on_order == "seller" and ao.get("status") == "callback_failed":
+                return (
+                    f"Welcome back, {user['name']}! A buyer placed an order for {qty_txt} tonnes of {ao['crop']} "
+                    f"at {fmt_naira(ao['offer'])} per tonne. We called you earlier but couldn't reach you. "
+                    "Would you like to continue that order, or buy or sell something new?"
+                )
+            if ao.get("logistics_status") in ("awaiting_farmer", "awaiting_buyer"):
+                when = " ".join(p for p in (ao.get("pickup_date") or "", ao.get("pickup_time") or "") if p) or "TBD"
+                pay = (ao.get("payment_method") or "TBD").replace("_", " ")
+                return (
+                    f"Welcome back, {user['name']}! You have a pending delivery confirmation for {qty_txt} tonnes of {ao['crop']}: "
+                    f"{when}, payment by {pay}. Would you like to continue that order, or buy or sell something new?"
+                )
             if role_on_order == "buyer" and last_fp is not None:
                 where = f"The seller came back at {fmt_naira(last_fp)} per tonne."
             else:
@@ -317,9 +331,11 @@ def call_context(s: dict) -> str:
                     "crop": ao["crop"],
                     "quantity_tonnes": ao["quantity_tonnes"],
                     "status": ao["status"],
+                    "missed_call": ao["status"] == "callback_failed",
                     "round": ao["rounds"],
                     "current_offer": ao["offer"],
                     "last_farmer_price": _last_farmer_price(ao),
+                    "logistics_status": ao.get("logistics_status"),
                     "their_role": ao.get("my_role"),
                     "waiting_on": "buyer" if ao["status"] == "awaiting_buyer" else "seller",
                 }

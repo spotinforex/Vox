@@ -388,12 +388,16 @@ class Store:
                 JOIN listings l ON l.id = o.listing_id
                 LEFT JOIN users fu ON fu.phone = l.phone
                 LEFT JOIN users bu ON bu.phone = o.buyer_phone
-                WHERE o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                WHERE (
+                    o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                    OR o.logistics_status IN ('awaiting_farmer', 'awaiting_buyer')
+                    OR (o.status = 'callback_failed' AND l.phone = ?)
+                )
                   AND (o.buyer_phone = ? OR l.phone = ?)
                 ORDER BY o.updated_at DESC, o.id DESC
                 LIMIT ?
                 """,
-                (phone, phone, limit),
+                (phone, phone, phone, limit),
             ).fetchall()
             out = []
             for r in rows:

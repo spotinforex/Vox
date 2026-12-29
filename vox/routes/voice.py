@@ -14,6 +14,7 @@ from vox.services.telephony import (
     call_farmer,
     escalate_farmer_unreachable,
     send_buyer_sms,
+    send_farmer_sms,
 )
 
 router = APIRouter()
@@ -91,16 +92,18 @@ async def twilio_status(
             config.store.update_order(order_id, buyer_notify_status="delivered")
         return {"ok": True}
 
-    # farmer_offer / farmer_result callback status
+    # farmer_offer / farmer_result / farmer_logistics callback status
     if call_sid and order.get("farmer_call_sid") and call_sid != order["farmer_call_sid"]:
         return {"ok": True, "ignored": "stale call_sid"}
     config.store.update_order(order_id, farmer_last_status=call_status)
-    if (
-        purpose == "farmer_offer"
-        and call_status in config.NO_ANSWER_STATUSES
-        and order["status"] in ("pending", "calling", "calling_farmer")
-        and not order["farmer_answered"]
-    ):
+    should_retry_farmer = (
+        purpose == "farmer_offer" and order["status"] in ("pending", "calling", "calling_farmer")
+    ) or (
+        purpose == "farmer_logistics" and order.get("logistics_status") in ("awaiting_farmer", "confirmed", "escalated")
+    ) or (
+        purpose == "farmer_result" and order["status"] in ("confirmed", "escalated", "callback_failed")
+    )
+    if should_retry_farmer and call_status in config.NO_ANSWER_STATUSES and not order["farmer_answered"]:
         if attempt < config.MAX_CALL_ATTEMPTS:
             spawn_bg(
                 call_farmer(
@@ -110,29 +113,34 @@ async def twilio_status(
                     purpose=purpose,
                 )
             )
-        else:
+        elif purpose == "farmer_offer":
             escalate_farmer_unreachable(
                 order_id,
                 f"Farmer did not answer after {config.MAX_CALL_ATTEMPTS} attempts ({call_status}).",
             )
+        else:
+            spawn_bg(send_farmer_sms(order_id, purpose=purpose))
     return {"ok": True}
 
 
 @router.post("/sms-status")
-async def sms_status(request: Request, order_id: int):
+async def sms_status(request: Request, order_id: int, recipient: str = "buyer"):
     raw_body = (await request.body()).decode("utf-8", errors="ignore")
     form = parse_qs(raw_body)
     status = form.get("MessageStatus", [""])[0].lower()  # queued, sent, delivered, undelivered, failed
     error_code = form.get("ErrorCode", [None])[0]
-    ev("sms_status", order_id=order_id, status=status, error_code=error_code)
+    ev("sms_status", order_id=order_id, recipient=recipient, status=status, error_code=error_code)
 
     order = config.store.get_order(order_id)
     if not order:
         return Response(status_code=204)
 
-    if status == "delivered":
-        config.store.update_order(order_id, buyer_notify_status="delivered")
+    if recipient == "buyer":
+        if status == "delivered":
+            config.store.update_order(order_id, buyer_notify_status="delivered")
+        elif status in ("undelivered", "failed"):
+            config.store.update_order(order_id, buyer_notify_status="sms_failed")
+            ev("operator_alert", order_id=order_id, kind="sms_delivery_failed", recipient="buyer", status=status, error_code=error_code)
     elif status in ("undelivered", "failed"):
-        config.store.update_order(order_id, buyer_notify_status="sms_failed")
-        ev("operator_alert", order_id=order_id, kind="sms_delivery_failed", status=status, error_code=error_code)
+        ev("operator_alert", order_id=order_id, kind="sms_delivery_failed", recipient="farmer", status=status, error_code=error_code)
     return Response(status_code=204)
