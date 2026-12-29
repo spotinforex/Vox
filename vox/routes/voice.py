@@ -116,3 +116,23 @@ async def twilio_status(
                 f"Farmer did not answer after {config.MAX_CALL_ATTEMPTS} attempts ({call_status}).",
             )
     return {"ok": True}
+
+
+@router.post("/sms-status")
+async def sms_status(request: Request, order_id: int):
+    raw_body = (await request.body()).decode("utf-8", errors="ignore")
+    form = parse_qs(raw_body)
+    status = form.get("MessageStatus", [""])[0].lower()  # queued, sent, delivered, undelivered, failed
+    error_code = form.get("ErrorCode", [None])[0]
+    ev("sms_status", order_id=order_id, status=status, error_code=error_code)
+
+    order = config.store.get_order(order_id)
+    if not order:
+        return Response(status_code=204)
+
+    if status == "delivered":
+        config.store.update_order(order_id, buyer_notify_status="delivered")
+    elif status in ("undelivered", "failed"):
+        config.store.update_order(order_id, buyer_notify_status="sms_failed")
+        ev("operator_alert", order_id=order_id, kind="sms_delivery_failed", status=status, error_code=error_code)
+    return Response(status_code=204)

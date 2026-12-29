@@ -61,7 +61,9 @@ def _serialize_order(o: dict) -> dict:
 async def api_dashboard():
     listings = [_serialize_listing(l) for l in config.store.list_all_listings()]
     orders = [_serialize_order(o) for o in config.store.list_all_orders()]
-    escalations = [o for o in orders if o["status"] in ("escalated", "callback_failed")]
+    escalations = [
+        o for o in orders if o["status"] in ("escalated", "callback_failed") or o.get("buyer_notify_status") == "sms_failed"
+    ]
     summary = {
         "registered_users": config.store.count_users(),
         "total_listings": len(listings),
