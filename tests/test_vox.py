@@ -757,6 +757,23 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         v_resp = self.client.post(f"/voice?order_id={oid}&purpose=farmer_offer&dropped_retry=1")
         self.assertIn('name="dropped_retry" value="1"', v_resp.text)
 
+        # Outbound dropped_retry WITHOUT order_id must use msg["to"] (not TWILIO_NUMBER) so caller is recognized
+        with self.client.websocket_connect("/ws") as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "setup",
+                        "from": config.TWILIO_NUMBER,
+                        "to": buyer["phone"],
+                        "callSid": "CA_DROP_CB",
+                        "customParameters": {"purpose": "inbound", "dropped_retry": "1"},
+                    }
+                )
+            )
+            msg = json.loads(ws.receive_text())
+            self.assertIn("Hi Amina", msg["token"])
+            self.assertIn("cut off", msg["token"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
