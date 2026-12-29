@@ -6,7 +6,8 @@ A voice-based agricultural marketplace for farmers and buyers in Nigeria without
 
 - **Caller recognition & instant welcome greeting** — Recognizes returning callers by phone number and greets them immediately (0 ms LLM wait) while pre-warming the Backboard thread in the background.
 - **Voice registration, profiles & listings** — Consent-based onboarding supporting `seller`, `buyer`, or `both` roles (`register_caller` / `update_profile`), listing create/update/cancel (`create_listing`, `update_listing`, `cancel_listing`), optional `grade` and `delivery_terms` (`farm_gate` / `seller_delivers`), and voice status lookup (`get_my_status`).
-- **Unit conversion for Nigerian markets** — Callers can quote quantities in `tonnes`, `kg`, `bags_100kg`, or `bags_50kg` (`vox/domain/units.py`); Vox converts them accurately to metric tonnes in code.
+- **Unit conversion for Nigerian markets** — Callers can quote quantities in `tonnes`, `kg`, `bags_100kg`, or `bags_50kg` (`vox/domain/units.py`) across `create_listing`, `update_listing`, `search_listings`, and `place_order`; Vox converts raw numbers accurately to metric tonnes in code and rejects tiny values that round to `0.0t`.
+- **Dropped-call recovery** — If a call cuts off abruptly during serious order, negotiation, or delivery talk (not casual hello/hi hangups), Vox waits briefly (`VOX_DROP_CALLBACK_DELAY_S`, default `3.0s`) and calls back once with `dropped_retry=1` to pick up where it left off (120s cooldown prevents loops).
 - **Stock reservation & deal receipts** — Active orders reserve `reserved_tonnes` on the listing to prevent double-selling (released on cancel/escalation, consumed on confirmation). Once both price and delivery/payment terms are confirmed, Vox sends a concise GSM-7 `NGN` receipt SMS to **both** buyer and seller.
 - **Order cancellation & rate limiting** — Buyers can cancel pending/active orders before confirmation (`cancel_order`), and `VOX_MAX_ORDERS_PER_HOUR` (default `10`) limits outbound callback chains per phone number to protect Twilio credit.
 - **Privacy-safe buyer search** — Filters active listings by crop and requested quantity (top 3 cheapest) without exposing `min_price` or phone numbers.
@@ -140,7 +141,7 @@ Vox/
 2. **Configure `.env`** (see `.env.example`):
    - Required: `PUBLIC_HOST`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER`, `BACKBOARD_API_KEY`
    - Optional Postgres/Supabase: `DATABASE_URL`, `VOX_DB_BACKEND=postgres`, `VOX_DB_SSL_ROOT_CERT=certs/prod-ca-2021.crt`
-   - Optional LLM/voice: `VOX_LLM_PROVIDER`, `VOX_MODEL`, `VOX_LANGUAGE`, `VOX_STREAM`, `Eleven_labs_voice_id`, `VOX_SMS_FROM`, `VOX_MAX_ORDERS_PER_HOUR`
+   - Optional LLM/voice: `VOX_LLM_PROVIDER`, `VOX_MODEL`, `VOX_LANGUAGE`, `VOX_STREAM`, `Eleven_labs_voice_id`, `VOX_SMS_FROM`, `VOX_MAX_ORDERS_PER_HOUR`, `VOX_DROP_CALLBACK_DELAY_S`
    - If `DATABASE_URL` is omitted (`VOX_DB_BACKEND=auto`), Vox falls back to local SQLite (`vox.db`).
 3. **Database schema (optional)**: Tables are created automatically on startup, or you can run `supabase/schema.sql` in the Supabase SQL Editor. To import existing `vox.db` rows:
    ```powershell

@@ -695,6 +695,68 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             config.MAX_ORDERS_PER_HOUR = old_limit
 
+    async def test_dropped_call_callback_only_on_serious_talk(self):
+        from vox.services import telephony
+
+        telephony._drop_callback_last.clear()
+        seller, buyer, lid = await self._seed_market()
+        oid = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 450000, "max_price": 450000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+
+        # 1. Casual hello/hi hangup -> NO callback
+        casual = {
+            "phone": buyer["phone"],
+            "order_id": None,
+            "purpose": "inbound",
+            "dropped_retry": False,
+            "serious_active": False,
+            "serious_completed": False,
+            "ended_cleanly": False,
+            "turn": 1,
+        }
+        self.assertFalse(relay._should_call_back_on_drop(casual))
+
+        # 2. Abrupt drop mid search/order -> YES callback
+        mid_order = {**casual, "serious_active": True}
+        self.assertTrue(relay._should_call_back_on_drop(mid_order))
+
+        # 3. Finished cleanly -> NO callback
+        done = {**mid_order, "serious_completed": True}
+        self.assertFalse(relay._should_call_back_on_drop(done))
+
+        # 4. Already a reconnect call -> NO infinite loop
+        retry_call = {**mid_order, "dropped_retry": True}
+        self.assertFalse(relay._should_call_back_on_drop(retry_call))
+
+        # 5. Active outbound farmer_offer dropped mid-call -> YES callback
+        farmer_drop = {
+            "phone": seller["phone"],
+            "order_id": oid,
+            "purpose": "farmer_offer",
+            "dropped_retry": False,
+            "serious_active": True,
+            "serious_completed": False,
+            "ended_cleanly": False,
+            "turn": 1,
+        }
+        self.assertTrue(relay._should_call_back_on_drop(farmer_drop))
+
+        ok = await telephony.call_back_dropped(seller["phone"], order_id=oid, purpose="farmer_offer", delay_s=0)
+        self.assertTrue(ok)
+        self.assertIn("dropped_retry=1", self.calls[-1]["url"])
+        # Cooldown blocks immediate second callback
+        ok2 = await telephony.call_back_dropped(seller["phone"], order_id=oid, purpose="farmer_offer", delay_s=0)
+        self.assertFalse(ok2)
+
+        # Greeting mentions dropped call & /voice passes dropped_retry param
+        self.assertIn("cut off", build_greeting({"phone": buyer["phone"], "order_id": None, "purpose": "inbound", "dropped_retry": True}).lower())
+        v_resp = self.client.post(f"/voice?order_id={oid}&purpose=farmer_offer&dropped_retry=1")
+        self.assertIn('name="dropped_retry" value="1"', v_resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,57 @@ from vox.domain.tools import run_tool
 from vox.logging_utils import ev, mask, ms
 from vox.services.assistant import ensure_assistant
 from vox.services.tasks import spawn_bg, t_created_mono
+from vox.services.telephony import call_back_dropped
+
+SERIOUS_START_TOOLS = {
+    "search_listings",
+    "create_listing",
+    "update_listing",
+    "place_order",
+    "resume_negotiation",
+    "set_order_logistics",
+    "farmer_price",
+    "buyer_reply",
+}
+SERIOUS_DONE_TOOLS = {
+    "create_listing",
+    "update_listing",
+    "place_order",
+    "farmer_price",
+    "buyer_reply",
+    "set_order_logistics",
+    "cancel_listing",
+    "cancel_order",
+}
+SERIOUS_ORDER_PURPOSES = {"farmer_offer", "buyer_counter", "buyer_logistics", "farmer_logistics"}
+
+
+def _should_call_back_on_drop(s: dict) -> bool:
+    """Only reconnect if the call dropped abruptly during serious order/negotiation/delivery talk."""
+    if not s.get("phone"):
+        return False
+    if s.get("dropped_retry"):  # never loop reconnect callbacks
+        return False
+    if s.get("ended_cleanly") or s.get("serious_completed"):
+        return False
+    if int(s.get("turn") or 0) < 1:  # ignore hangup on initial hello/greeting
+        return False
+
+    oid = s.get("order_id")
+    purpose = s.get("purpose") or "inbound"
+    if oid and purpose in SERIOUS_ORDER_PURPOSES:
+        order = config.store.get_order(oid)
+        if not order:
+            return False
+        if purpose == "farmer_offer":
+            return order.get("status") in ("pending", "calling", "calling_farmer", "negotiating")
+        if purpose == "buyer_counter":
+            return order.get("status") == "awaiting_buyer"
+        if purpose == "buyer_logistics":
+            return order.get("logistics_status") == "awaiting_buyer"
+        if purpose == "farmer_logistics":
+            return order.get("logistics_status") == "awaiting_farmer"
+    return bool(s.get("serious_active"))
 
 router = APIRouter()
 
@@ -305,6 +356,10 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
                 t_tool = time.perf_counter()
                 out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
                 tools_used.append(tc.function.name)
+                if tc.function.name in SERIOUS_START_TOOLS:
+                    s["serious_active"] = True
+                if tc.function.name in SERIOUS_DONE_TOOLS and out.get("ok") is True:
+                    s["serious_completed"] = True
                 ev(
                     "tool",
                     call_sid=sid,
@@ -344,6 +399,7 @@ async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float) -> No
         ev("turn_cancelled", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt))
         raise
     except Exception as e:
+        s["ended_cleanly"] = True
         ev("turn_error", call_sid=s["call_sid"], turn=turn, after_ms=ms(t_prompt), error=repr(e)[:300])
         try:
             await send_text(ws, "Sorry, I'm having a problem right now. Please call back in a few minutes.", True)
@@ -369,10 +425,15 @@ async def ws_endpoint(ws: WebSocket):
                 cp = msg.get("customParameters") or {}
                 oid = cp.get("order_id")
                 purpose = cp.get("purpose") or ("farmer_offer" if oid else "inbound")
+                dropped_retry = str(cp.get("dropped_retry") or "") in ("1", "true", "True")
                 s = {
                     "phone": msg.get("to") if oid else msg.get("from"),  # outbound: recipient is the "to"
                     "order_id": int(oid) if oid else None,
                     "purpose": purpose,
+                    "dropped_retry": dropped_retry,
+                    "serious_active": bool(oid and purpose in SERIOUS_ORDER_PURPOSES),
+                    "serious_completed": False,
+                    "ended_cleanly": False,
                     "call_sid": msg.get("callSid"),
                     "thread_id": None,
                     "thread_task": None,
@@ -457,3 +518,11 @@ async def ws_endpoint(ws: WebSocket):
                 first_token_p50_ms=round(statistics.median(ft)) if ft else None,
                 first_token_max_ms=max(ft) if ft else None,
             )
+            if _should_call_back_on_drop(s):
+                spawn_bg(
+                    call_back_dropped(
+                        s["phone"],
+                        order_id=s.get("order_id"),
+                        purpose=s.get("purpose") or "inbound",
+                    )
+                )
