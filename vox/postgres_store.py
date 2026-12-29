@@ -35,6 +35,9 @@ _ORDER_COLUMNS = {
     "buyer_answered",
     "buyer_notify_status",
     "buyer_sms_body",
+    "pickup_date",
+    "pickup_location",
+    "payment_method",
     "t_created_mono",
 }
 
@@ -438,6 +441,28 @@ class PostgresStore:
                 (buyer_phone, limit),
             ).fetchall()
             return [self._decode_order(r) for r in rows if r]
+
+        return self._run(_op)  # type: ignore[return-value]
+
+    def get_active_orders_for_phone(self, phone: str, limit: int = 5) -> list[dict[str, Any]]:
+        def _op(conn):
+            rows = conn.execute(
+                f"""
+                {self._ORDER_SELECT}
+                WHERE o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                  AND (o.buyer_phone = %s OR l.phone = %s)
+                ORDER BY o.updated_at DESC, o.id DESC
+                LIMIT %s
+                """,
+                (phone, phone, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = self._decode_order(r)
+                if d:
+                    d["my_role"] = "seller" if d.get("farmer_phone") == phone else "buyer"
+                    out.append(d)
+            return out
 
         return self._run(_op)  # type: ignore[return-value]
 

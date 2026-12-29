@@ -22,6 +22,7 @@ def need(name: str) -> str:
 
 PUBLIC_HOST = need("PUBLIC_HOST")  # e.g. abc123.ngrok.app, no https://
 TWILIO_NUMBER = need("TWILIO_NUMBER")
+SMS_FROM = os.getenv("VOX_SMS_FROM") or TWILIO_NUMBER
 TWILIO_ACCOUNT_SID = need("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = need("TWILIO_AUTH_TOKEN")
 BACKBOARD_API_KEY = need("BACKBOARD_API_KEY")

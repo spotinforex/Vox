@@ -32,25 +32,25 @@ def build_buyer_sms(order: dict, purpose: str = "buyer_result") -> str:
     qty = order["quantity_tonnes"]
     if purpose == "buyer_counter" and order["status"] == "awaiting_buyer":
         farmer_p = _last_farmer_price(order)
-        price_txt = f"{round(farmer_p):,} naira per tonne" if farmer_p is not None else "a counter price"
+        price_txt = f"NGN {round(farmer_p):,}/t" if farmer_p is not None else "a counter price"
         return (
-            f"Vox update: On order #{order['id']} ({qty:g} tonnes of {crop}), the seller countered at "
-            f"{price_txt} (round {order['rounds']}/3). Call Vox back to accept or counter."
+            f"Vox: Order #{order['id']} ({qty:g}t {crop}), seller countered {price_txt} "
+            f"(round {order['rounds']}/3). Call Vox to accept or counter."
         )
     if order["status"] == "confirmed":
         price = order["final_price"] if order.get("final_price") is not None else order["offer"]
         return (
-            f"Vox update: Order #{order['id']} for {qty:g} tonnes of {crop} is CONFIRMED "
-            f"at {round(price):,} naira per tonne. A confirmation note is saved in Vox."
+            f"Vox: Order #{order['id']} ({qty:g}t {crop}) CONFIRMED at NGN {round(price):,}/t. "
+            "Saved in Vox."
         )
     if order["status"] == "callback_failed":
         return (
-            f"Vox update: We could not reach the farmer for order #{order['id']} "
-            f"({qty:g} tonnes of {crop}). A Vox team member will follow up with you shortly."
+            f"Vox: Could not reach seller for order #{order['id']} ({qty:g}t {crop}). "
+            "Our team will follow up shortly."
         )
     return (
-        f"Vox update: No agreement was reached yet on order #{order['id']} "
-        f"({qty:g} tonnes of {crop}). We have escalated it and a Vox team member will follow up."
+        f"Vox: No deal yet on order #{order['id']} ({qty:g}t {crop}). "
+        "Escalated; our team will follow up."
     )
 
 
@@ -58,30 +58,34 @@ async def send_buyer_sms(order_id: int, purpose: str = "buyer_result") -> bool:
     order = config.store.get_order(order_id)
     if not order:
         return False
-    if order["buyer_notify_status"] in ("sms_sent", "delivered"):
+    if order.get("buyer_notify_status") in ("sms_sending", "sms_sent", "delivered"):
         return True
     body = build_buyer_sms(order, purpose=purpose)
+    # Claim before await so concurrent retries cannot send duplicate SMS messages.
+    config.store.update_order(order_id, buyer_notify_status="sms_sending", buyer_sms_body=body)
     t0 = time.perf_counter()
     try:
         msg = await asyncio.to_thread(
             config.twilio.messages.create,
             to=order["buyer_phone"],
-            from_=config.TWILIO_NUMBER,
+            from_=getattr(config, "SMS_FROM", None) or config.TWILIO_NUMBER,
             body=body,
+            status_callback=build_url("/sms-status", order_id=order_id),
         )
-        config.store.update_order(order_id, buyer_notify_status="sms_sent", buyer_sms_body=body)
-        ev(
-            "buyer_sms_sent",
-            order_id=order_id,
-            ms=ms(t0),
-            message_sid=getattr(msg, "sid", None),
-            to=mask(order["buyer_phone"]),
-        )
-        return True
     except Exception as e:
-        config.store.update_order(order_id, buyer_notify_status="sms_failed", buyer_sms_body=body)
+        config.store.update_order(order_id, buyer_notify_status="sms_failed")
         ev("buyer_sms_error", order_id=order_id, ms=ms(t0), error=repr(e)[:300], to=mask(order["buyer_phone"]))
+        ev("operator_alert", order_id=order_id, kind="sms_failed", detail=repr(e)[:200])
         return False
+    config.store.update_order(order_id, buyer_notify_status="sms_sent")
+    ev(
+        "buyer_sms_sent",
+        order_id=order_id,
+        ms=ms(t0),
+        message_sid=getattr(msg, "sid", None),
+        to=mask(order["buyer_phone"]),
+    )
+    return True
 
 
 def escalate_farmer_unreachable(order_id: int, reason: str) -> None:

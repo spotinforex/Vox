@@ -19,6 +19,10 @@ BASE_PROMPT = (
     "If you mishear twice, say so plainly and move on. "
     "The first message of each call starts with a CALL CONTEXT block telling you who is on the line and what to do. "
     "For returning callers, greet them warmly by name like 'Welcome back, Emeka.' "
+    "If a returning caller has an ongoing negotiation, ALWAYS mention it first and ask whether they want to continue that negotiation "
+    "or buy or sell something new. If they choose to continue, call resume_negotiation with that order_id, give a short clear recap "
+    "of where the negotiation stopped (crop, quantity, round, and latest price), and then continue directly using farmer_price (for sellers) "
+    "or buyer_reply (for buyers). "
     "For buyer searches, ask for both crop and quantity in tonnes, call search_listings, and read the top 2 or 3 matches. "
     "Asking prices are starting prices and ARE negotiable—never insist on the asking price or reject a lower offer yourself. "
     "When a buyer is interested in a listing, invite them to make an offer: ask for their starting offer price per tonne "
@@ -28,7 +32,8 @@ BASE_PROMPT = (
     "and never reveal the seller's minimum price. "
     "For farmer callbacks: reference the listing, quantity, and proposed price. If the farmer accepts the stated offer price, "
     "call farmer_price with that offered price. If the farmer names a different price, call farmer_price with that price. "
-    "Follow the tool result exactly: accept -> confirm the agreed price and ask about pickup; "
+    "Follow the tool result exactly: accept -> confirm the agreed price, then ask about pickup day/location and payment method "
+    "(cash on delivery, bank transfer, or escrow) and save them with set_order_logistics; "
     "counter -> thank the farmer and say you will take their price to the buyer and call them back shortly; "
     "escalate -> say no deal was reached and a Vox team member will call them. "
     "For buyer counter-offer callbacks: share the seller's latest price and ask whether the buyer accepts it or wants to send a counter price. "
@@ -122,6 +127,21 @@ def build_greeting(s: dict) -> str:
 
     user = config.store.get_user(s["phone"]) if s.get("phone") else None
     if user:
+        active = config.store.get_active_orders_for_phone(s["phone"], limit=1)
+        if active:
+            ao = active[0]
+            last_fp = _last_farmer_price(ao)
+            role_on_order = ao.get("my_role") or user["role"]
+            qty_txt = _fmt_qty(ao["quantity_tonnes"])
+            if role_on_order == "buyer" and last_fp is not None:
+                where = f"The seller came back at {fmt_naira(last_fp)} per tonne."
+            else:
+                where = f"The current offer is {fmt_naira(ao['offer'])} per tonne."
+            round_txt = max(1, int(ao.get("rounds") or 0))
+            return (
+                f"Welcome back, {user['name']}! You have an ongoing negotiation for {qty_txt} tonnes of {ao['crop']}, "
+                f"round {round_txt} of 3. {where} Would you like to continue that negotiation, or buy or sell something new?"
+            )
         return f"Welcome back, {user['name']}! It's Chika at Vox. How can I help you today?"
 
     return (
@@ -231,9 +251,32 @@ def call_context(s: dict) -> str:
                     for o in orders
                 ]
                 extra = f" Their recent orders: {json.dumps(summary)}."
+        active = config.store.get_active_orders_for_phone(s["phone"], limit=3)
+        active_block = ""
+        if active:
+            active_summary = [
+                {
+                    "order_id": ao["id"],
+                    "crop": ao["crop"],
+                    "quantity_tonnes": ao["quantity_tonnes"],
+                    "status": ao["status"],
+                    "round": ao["rounds"],
+                    "current_offer": ao["offer"],
+                    "last_farmer_price": _last_farmer_price(ao),
+                    "their_role": ao.get("my_role"),
+                    "waiting_on": "buyer" if ao["status"] == "awaiting_buyer" else "seller",
+                }
+                for ao in active
+            ]
+            active_block = (
+                f" ONGOING NEGOTIATIONS: {json.dumps(active_summary)}. "
+                "FIRST check if they want to continue an ongoing negotiation or buy/sell something new. "
+                "If they say continue, call resume_negotiation(order_id), recap where it stopped, and continue "
+                "using farmer_price (seller) or buyer_reply (buyer)."
+            )
         return (
             f"CALL CONTEXT: inbound call from a known caller: name={user['name']}, location={user['location']}, "
-            f"role={user['role']}.{extra} Greet them naturally and warmly as Chika at Vox, like "
+            f"role={user['role']}.{extra}{active_block} Greet them naturally and warmly as Chika at Vox, like "
             f"'Welcome back, {user['name']}! Good to hear from you. How can I help today?' "
             "Sellers can create or update listings; buyers can search listings, make offers below the asking price, and negotiate through Vox (calling place_order calls the seller)."
         )
