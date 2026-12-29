@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[oc]
+.env
+.env.*
+!.env.example
+vox.db
+vox.db-wal
+vox.db-shm
+vox_events.jsonl
+tests
+scripts
+README.md
+LICENSE
