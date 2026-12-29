@@ -622,6 +622,16 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(l_res["ok"] and l_res["quantity_tonnes"] == 5.0)
         lid = l_res["listing_id"]
 
+        # Searching in bags (e.g. 20 bags_100kg = 2t) must find the 5t listing
+        bag_hits = await run_tool(buyer2, "search_listings", {"crop": "Beans", "quantity_tonnes": 20, "unit": "bags_100kg"})
+        self.assertEqual(len(bag_hits["results"]), 1)
+        # Updating in bags converts cleanly too
+        upd_bags = await run_tool(trader, "update_listing", {"listing_id": lid, "quantity_tonnes": 50, "unit": "bags_100kg"})
+        self.assertTrue(upd_bags["ok"] and upd_bags["quantity_tonnes"] == 5.0)
+        # Tiny value that rounds to 0.0 tonnes is rejected
+        with self.assertRaises(ValueError):
+            to_tonnes(0.0001, "bags_50kg")
+
         # Place order for 4 tonnes -> reserves 4t, leaving only 1t available
         o1 = await run_tool(
             buyer2, "place_order", {"listing_id": lid, "quantity_tonnes": 4, "offer_price": 550000, "max_price": 580000}
