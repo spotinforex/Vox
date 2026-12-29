@@ -22,10 +22,11 @@ RUN apt-get update \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy application code, dashboard assets, and SQL schema
+# Copy application code, dashboard assets, TLS CA cert, and SQL schema
 COPY main.py latency_report.py ./
 COPY vox ./vox
 COPY supabase ./supabase
+COPY certs ./certs
 
 # Run as a non-root user
 RUN useradd --create-home --shell /bin/bash appuser \
