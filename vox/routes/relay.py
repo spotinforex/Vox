@@ -426,8 +426,9 @@ async def ws_endpoint(ws: WebSocket):
                 oid = cp.get("order_id")
                 purpose = cp.get("purpose") or ("farmer_offer" if oid else "inbound")
                 dropped_retry = str(cp.get("dropped_retry") or "") in ("1", "true", "True")
+                is_outbound = bool(oid) or dropped_retry or msg.get("from") == config.TWILIO_NUMBER
                 s = {
-                    "phone": msg.get("to") if oid else msg.get("from"),  # outbound: recipient is the "to"
+                    "phone": msg.get("to") if is_outbound else msg.get("from"),  # outbound: recipient is the "to"
                     "order_id": int(oid) if oid else None,
                     "purpose": purpose,
                     "dropped_retry": dropped_retry,
@@ -460,7 +461,7 @@ async def ws_endpoint(ws: WebSocket):
                 ev(
                     "call_setup",
                     call_sid=s["call_sid"],
-                    direction="outbound" if oid else "inbound",
+                    direction="outbound" if is_outbound else "inbound",
                     purpose=purpose,
                     caller=mask(s["phone"]),
                     **fields,
