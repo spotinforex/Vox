@@ -104,6 +104,68 @@ async def consume_stream(ws: WebSocket, s: dict, events, state: dict, t_prompt: 
 
 LLM_TURN_RETRIES = 3
 LLM_RETRY_BASE_S = 0.4
+FILLER_DELAY_S = 2.0
+
+
+async def _ensure_thread(s: dict, turn: int) -> bool:
+    """Return True if this call just created/attached the thread (so caller should prepend CALL CONTEXT)."""
+    sid = s["call_sid"]
+    if s["thread_id"]:
+        return False
+    # If setup kicked off background pre-warming, wait for it instead of creating a second thread.
+    pw = s.get("thread_task")
+    if pw is not None:
+        try:
+            await pw
+        except Exception:
+            pass
+        s["thread_task"] = None
+        if s["thread_id"]:
+            return True
+    if not config.ASSISTANT_ID:
+        ready = await ensure_assistant(max_attempts=2, base_s=0.5)
+        if not ready:
+            raise RuntimeError("LLM assistant is temporarily unavailable")
+    t0 = time.perf_counter()
+    thread = await _retry_llm(
+        "create_thread",
+        sid,
+        turn,
+        lambda: config.bb.create_thread(config.ASSISTANT_ID),
+    )
+    s["thread_id"] = str(thread.thread_id)
+    ev("create_thread", call_sid=sid, ms=ms(t0), prewarmed=False)
+    return True
+
+
+async def _prewarm_thread(s: dict) -> None:
+    """Create the Backboard thread while the caller listens to the instant auto-greeting."""
+    if s.get("thread_id") or not config.ASSISTANT_ID:
+        return
+    t0 = time.perf_counter()
+    try:
+        thread = await config.bb.create_thread(config.ASSISTANT_ID)
+        s["thread_id"] = str(thread.thread_id)
+        ev("create_thread", call_sid=s["call_sid"], ms=ms(t0), prewarmed=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        ev("prewarm_thread_error", call_sid=s["call_sid"], ms=ms(t0), error=repr(err)[:200])
+
+
+async def _maybe_send_filler(ws: WebSocket, s: dict, state: dict, turn: int) -> None:
+    """Speak a brief natural filler if the LLM/tool round hasn't emitted text after FILLER_DELAY_S."""
+    try:
+        await asyncio.sleep(FILLER_DELAY_S)
+        if not state["first_sent"] and not state.get("filler_sent"):
+            state["filler_sent"] = True
+            filler = "Just a moment. "
+            await send_text(ws, filler, False)
+            ev("latency_filler", call_sid=s["call_sid"], turn=turn, after_ms=round(FILLER_DELAY_S * 1000))
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
 
 
 def _is_retryable_llm_error(err: Exception) -> bool:
@@ -151,132 +213,125 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         except Exception as e:
             ev("cancel_run_error", call_sid=sid, turn=turn, ms=ms(t0), error=repr(e)[:300])
         s["pending_run"] = None
-    if not s["thread_id"]:
-        if not config.ASSISTANT_ID:
-            ready = await ensure_assistant(max_attempts=2, base_s=0.5)
-            if not ready:
-                raise RuntimeError("LLM assistant is temporarily unavailable")
-        t0 = time.perf_counter()
-        thread = await _retry_llm(
-            "create_thread",
-            sid,
-            turn,
-            lambda: config.bb.create_thread(config.ASSISTANT_ID),
-        )
-        s["thread_id"] = str(thread.thread_id)
-        ev("create_thread", call_sid=sid, ms=ms(t0))
+    if not s["context_sent"]:
+        await _ensure_thread(s, turn)
         ctx = call_context(s)
         if s.get("auto_greeted"):
             ctx += f'\n(You ALREADY opened the call by saying: "{s["auto_greeted"]}". Do NOT greet again—continue directly from the caller\'s reply below.)'
         user_text = f"{ctx}\n\n{user_text}"
+        s["context_sent"] = True
     if s["heard"] is not None:
         user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
         s["heard"] = None
 
-    state = {"first_sent": False, "chars": 0}
+    state = {"first_sent": False, "filler_sent": False, "chars": 0}
     rounds, tools_used, outputs, submitted_ids = 0, [], None, set()
-    while True:
-        rounds += 1
-        t_req = time.perf_counter()
-        tid = s["thread_id"]
-        op_name = "add_message" if outputs is None else "submit_tool_outputs"
+    filler_task = spawn_bg(_maybe_send_filler(ws, s, state, turn))
+    try:
+        while True:
+            rounds += 1
+            t_req = time.perf_counter()
+            tid = s["thread_id"]
+            op_name = "add_message" if outputs is None else "submit_tool_outputs"
 
-        async def _call_round():
-            if config.STREAM:
+            async def _call_round():
+                if config.STREAM:
+                    if outputs is None:
+                        events = await config.bb.add_message(
+                            thread_id=tid,
+                            content=user_text,
+                            llm_provider=config.PROVIDER,
+                            model_name=config.MODEL,
+                            stream=True,
+                        )
+                    else:
+                        events = await config.bb.submit_tool_outputs_simple(
+                            thread_id=tid, tool_outputs=outputs, stream=True
+                        )
+                    return await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+
                 if outputs is None:
-                    events = await config.bb.add_message(
+                    resp = await config.bb.add_message(
                         thread_id=tid,
                         content=user_text,
                         llm_provider=config.PROVIDER,
                         model_name=config.MODEL,
-                        stream=True,
+                        stream=False,
                     )
                 else:
-                    events = await config.bb.submit_tool_outputs_simple(
-                        thread_id=tid, tool_outputs=outputs, stream=True
+                    resp = await config.bb.submit_tool_outputs_simple(
+                        thread_id=tid, tool_outputs=outputs, stream=False
                     )
-                return await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+                r_calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
+                if r_calls and resp.run_id:
+                    s["pending_run"] = resp.run_id
+                r_usage = {
+                    "input_tokens": msg_field(resp, "input_tokens"),
+                    "output_tokens": msg_field(resp, "output_tokens"),
+                }
+                if resp.content:
+                    await emit(ws, s, resp.content, state, t_prompt, turn)
+                return r_calls, None, r_usage
 
-            if outputs is None:
-                resp = await config.bb.add_message(
-                    thread_id=tid,
-                    content=user_text,
-                    llm_provider=config.PROVIDER,
-                    model_name=config.MODEL,
-                    stream=False,
-                )
-            else:
-                resp = await config.bb.submit_tool_outputs_simple(
-                    thread_id=tid, tool_outputs=outputs, stream=False
-                )
-            r_calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
-            if r_calls and resp.run_id:
-                s["pending_run"] = resp.run_id
-            r_usage = {
-                "input_tokens": msg_field(resp, "input_tokens"),
-                "output_tokens": msg_field(resp, "output_tokens"),
-            }
-            if resp.content:
-                await emit(ws, s, resp.content, state, t_prompt, turn)
-            return r_calls, None, r_usage
-
-        calls, ttft, usage = await _retry_llm(
-            op_name,
-            sid,
-            turn,
-            _call_round,
-            can_retry=lambda: not state["first_sent"],
-        )
-        ev(
-            "llm_round",
-            call_sid=sid,
-            turn=turn,
-            round=rounds,
-            provider=config.PROVIDER,
-            model=config.MODEL,
-            stream=config.STREAM,
-            ttft_ms=ttft,
-            total_ms=ms(t_req),
-            tool_calls=len(calls),
-            **usage,
-        )
-        # Guard against duplicate tool_call_id replays across rounds in the same turn.
-        calls = [tc for tc in calls if tc.id not in submitted_ids]
-        if not calls or rounds > config.MAX_TOOL_ROUNDS:
-            if not calls:
-                s["pending_run"] = None  # run finished normally
-            break
-        outputs = []
-        for tc in calls:
-            submitted_ids.add(tc.id)
-            t_tool = time.perf_counter()
-            out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
-            tools_used.append(tc.function.name)
+            calls, ttft, usage = await _retry_llm(
+                op_name,
+                sid,
+                turn,
+                _call_round,
+                can_retry=lambda: not state["first_sent"],
+            )
             ev(
-                "tool",
+                "llm_round",
                 call_sid=sid,
                 turn=turn,
-                name=tc.function.name,
-                ms=ms(t_tool),
-                ok=out.get("ok"),
-                reason=out.get("reason") if out.get("ok") is False else None,
+                round=rounds,
+                provider=config.PROVIDER,
+                model=config.MODEL,
+                stream=config.STREAM,
+                ttft_ms=ttft,
+                total_ms=ms(t_req),
+                tool_calls=len(calls),
+                **usage,
             )
-            outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
+            # Guard against duplicate tool_call_id replays across rounds in the same turn.
+            calls = [tc for tc in calls if tc.id not in submitted_ids]
+            if not calls or rounds > config.MAX_TOOL_ROUNDS:
+                if not calls:
+                    s["pending_run"] = None  # run finished normally
+                break
+            outputs = []
+            for tc in calls:
+                submitted_ids.add(tc.id)
+                t_tool = time.perf_counter()
+                out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
+                tools_used.append(tc.function.name)
+                ev(
+                    "tool",
+                    call_sid=sid,
+                    turn=turn,
+                    name=tc.function.name,
+                    ms=ms(t_tool),
+                    ok=out.get("ok"),
+                    reason=out.get("reason") if out.get("ok") is False else None,
+                )
+                outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
 
-    if state["chars"] == 0:
-        s["mishear_count"] += 1
-        if s["mishear_count"] >= 2:
-            fallback = "Sorry, I still couldn't catch that. Let's move on."
-            s["mishear_count"] = 0
+        if state["chars"] == 0:
+            s["mishear_count"] += 1
+            if s["mishear_count"] >= 2:
+                fallback = "Sorry, I still couldn't catch that. Let's move on."
+                s["mishear_count"] = 0
+            else:
+                fallback = "Sorry, I did not catch that. Could you say it again?"
+            await emit(ws, s, fallback, state, t_prompt, turn)
+            ev("empty_reply", call_sid=sid, turn=turn, mishear_count=s["mishear_count"])
         else:
-            fallback = "Sorry, I did not catch that. Could you say it again?"
-        await emit(ws, s, fallback, state, t_prompt, turn)
-        ev("empty_reply", call_sid=sid, turn=turn, mishear_count=s["mishear_count"])
-    else:
-        s["mishear_count"] = 0
-    await send_text(ws, "", True)
-    s["t_last_done"] = time.perf_counter()
-    ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=state["chars"])
+            s["mishear_count"] = 0
+        await send_text(ws, "", True)
+        s["t_last_done"] = time.perf_counter()
+        ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=state["chars"])
+    finally:
+        filler_task.cancel()
 
 
 async def respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float) -> None:
@@ -320,6 +375,8 @@ async def ws_endpoint(ws: WebSocket):
                     "purpose": purpose,
                     "call_sid": msg.get("callSid"),
                     "thread_id": None,
+                    "thread_task": None,
+                    "context_sent": False,
                     "pending_run": None,
                     "heard": None,
                     "task": None,
@@ -352,6 +409,7 @@ async def ws_endpoint(ws: WebSocket):
                 await send_text(ws, greeting, True)
                 s["t_last_done"] = time.perf_counter()
                 ev("auto_greeting", call_sid=s["call_sid"], purpose=purpose, chars=len(greeting))
+                s["thread_task"] = spawn_bg(_prewarm_thread(s))
             elif kind == "prompt" and s:
                 t = time.perf_counter()
                 gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
@@ -388,6 +446,8 @@ async def ws_endpoint(ws: WebSocket):
         if s:
             if s["task"]:
                 s["task"].cancel()
+            if s.get("thread_task"):
+                s["thread_task"].cancel()
             ft = s["first_token_ms"]
             ev(
                 "call_end",

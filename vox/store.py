@@ -69,6 +69,9 @@ class Store:
                     buyer_answered INTEGER NOT NULL DEFAULT 0,
                     buyer_notify_status TEXT NOT NULL DEFAULT 'none',
                     buyer_sms_body TEXT,
+                    pickup_date TEXT,
+                    pickup_location TEXT,
+                    payment_method TEXT,
                     t_created_mono REAL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -76,6 +79,11 @@ class Store:
                 );
                 """
             )
+            # Safe additive migration for existing SQLite databases
+            existing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(orders)").fetchall()}
+            for col in ("pickup_date", "pickup_location", "payment_method"):
+                if col not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -297,6 +305,9 @@ class Store:
         "buyer_answered",
         "buyer_notify_status",
         "buyer_sms_body",
+        "pickup_date",
+        "pickup_location",
+        "payment_method",
         "t_created_mono",
     }
 

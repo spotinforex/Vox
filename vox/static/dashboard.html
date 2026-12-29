@@ -529,6 +529,9 @@
                   <td>
                     <div>${badge(o.status)} <span class="muted mono">${esc(o.rounds)}/3 rounds</span></div>
                     ${renderTrail(o.history)}
+                    ${(o.pickup_date || o.pickup_location || o.payment_method)
+                      ? `<div class="muted" style="margin-top:4px">Pickup: ${esc([o.pickup_date, o.pickup_location].filter(Boolean).join(" · ") || "TBD")}${o.payment_method ? ` · Pay: ${esc(labelStatus(o.payment_method))}` : ""}</div>`
+                      : ""}
                   </td>
                   <td>${notifyLabel(o)}</td>
                 </tr>

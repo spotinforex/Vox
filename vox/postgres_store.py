@@ -35,6 +35,9 @@ _ORDER_COLUMNS = {
     "buyer_answered",
     "buyer_notify_status",
     "buyer_sms_body",
+    "pickup_date",
+    "pickup_location",
+    "payment_method",
     "t_created_mono",
 }
 

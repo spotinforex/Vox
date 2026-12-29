@@ -52,6 +52,9 @@ def _serialize_order(o: dict) -> dict:
         "buyer_last_status": o["buyer_last_status"],
         "buyer_notify_status": o["buyer_notify_status"],
         "buyer_sms_body": o["buyer_sms_body"],
+        "pickup_date": o.get("pickup_date"),
+        "pickup_location": o.get("pickup_location"),
+        "payment_method": o.get("payment_method"),
         "created_at": o["created_at"],
         "updated_at": o["updated_at"],
     }

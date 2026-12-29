@@ -120,6 +120,26 @@ TOOLS = [
             "required": ["order_id"],
         },
     },
+    {
+        "name": "set_order_logistics",
+        "description": (
+            "Save pickup date/window, pickup location, and payment method on a confirmed or active order. "
+            "Call this once the caller confirms pickup and payment details."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "integer"},
+                "pickup_date": {"type": "string"},
+                "pickup_location": {"type": "string"},
+                "payment_method": {
+                    "type": "string",
+                    "description": "e.g. cash_on_delivery, bank_transfer, or escrow",
+                },
+            },
+            "required": ["order_id"],
+        },
+    },
 ]
 
 # Backboard takes OpenAI-style tool definitions
@@ -362,6 +382,37 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             "last_farmer_price": last_fp,
             "history_summary": history_summary,
             "next_tool": next_tool,
+        }
+
+    if name == "set_order_logistics":
+        try:
+            oid = int(a["order_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid order_id is required"}
+        order = config.store.get_order(oid)
+        if not order:
+            return {"ok": False, "reason": "order not found"}
+        if order.get("farmer_phone") != phone and order.get("buyer_phone") != phone:
+            return {"ok": False, "reason": "you are not part of this order"}
+
+        updates: dict[str, Any] = {}
+        if a.get("pickup_date"):
+            updates["pickup_date"] = str(a["pickup_date"]).strip()
+        if a.get("pickup_location"):
+            updates["pickup_location"] = str(a["pickup_location"]).strip()
+        if a.get("payment_method"):
+            pm = str(a["payment_method"]).strip().lower().replace(" ", "_")
+            updates["payment_method"] = pm
+        if not updates:
+            return {"ok": False, "reason": "provide at least one of pickup_date, pickup_location, or payment_method"}
+
+        updated = config.store.update_order(oid, **updates)
+        return {
+            "ok": True,
+            "order_id": oid,
+            "pickup_date": updated.get("pickup_date"),
+            "pickup_location": updated.get("pickup_location"),
+            "payment_method": updated.get("payment_method"),
         }
 
     return {"ok": False, "reason": "unknown tool"}

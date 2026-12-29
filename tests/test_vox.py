@@ -1,0 +1,429 @@
+"""Consolidated end-to-end and unit tests for Vox (stdlib unittest, isolated from live DB/Twilio/LLM).
+
+Run:
+  .venv\\Scripts\\python.exe -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import dotenv
+
+# Prevent tests from reading live credentials in .env or touching Supabase/Twilio/Backboard.
+dotenv.load_dotenv = lambda *args, **kwargs: False
+
+_TMP = tempfile.TemporaryDirectory()
+os.environ.update(
+    {
+        "PUBLIC_HOST": "demo.example.ngrok.app",
+        "TWILIO_NUMBER": "+15550009999",
+        "TWILIO_ACCOUNT_SID": "AC_TEST",
+        "TWILIO_AUTH_TOKEN": "AUTH_TEST",
+        "BACKBOARD_API_KEY": "BB_TEST",
+        "VOX_DB_BACKEND": "sqlite",
+        "VOX_DB_PATH": str(Path(_TMP.name) / "test.db"),
+        "VOX_LOG_FILE": str(Path(_TMP.name) / "events.jsonl"),
+        "VOX_RETRY_BACKOFF_S": "0",
+    }
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import main  # noqa: E402
+from backboard import BackboardAPIError  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from vox import config, logging_utils  # noqa: E402
+from vox.domain.prompts import build_greeting, call_context  # noqa: E402
+from vox.domain.tools import run_tool  # noqa: E402
+from vox.postgres_store import PostgresStore, SCHEMA_PATH  # noqa: E402
+from vox.routes import relay  # noqa: E402
+from vox.services.assistant import ensure_assistant  # noqa: E402
+from vox.store import Store, create_store  # noqa: E402
+
+
+def tearDownModule():
+    for h in list(logging_utils.log.handlers):
+        h.close()
+        logging_utils.log.removeHandler(h)
+    config.store.close()
+    _TMP.cleanup()
+
+
+class FakeWS:
+    def __init__(self):
+        self.sent: list[str] = []
+
+    async def send_text(self, s: str):
+        self.sent.append(s)
+
+
+class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # Reset tables between test methods using a fresh SQLite file.
+        self._db_tmp = tempfile.TemporaryDirectory()
+        self._old_store = config.store
+        config.store = Store(str(Path(self._db_tmp.name) / "case.db"))
+        self.calls: list[dict] = []
+        self.sms: list[dict] = []
+
+        def fake_call(**kwargs):
+            sid = f"CA_{len(self.calls) + 1}"
+            self.calls.append({"sid": sid, **kwargs})
+            return SimpleNamespace(sid=sid)
+
+        def fake_sms(**kwargs):
+            sid = f"SM_{len(self.sms) + 1}"
+            self.sms.append({"sid": sid, **kwargs})
+            return SimpleNamespace(sid=sid)
+
+        config.twilio = SimpleNamespace(
+            calls=SimpleNamespace(create=fake_call),
+            messages=SimpleNamespace(create=fake_sms),
+        )
+        self.client = TestClient(main.app)
+
+    def tearDown(self):
+        config.store.close()
+        config.store = self._old_store
+        self._db_tmp.cleanup()
+
+    async def _seed_market(self):
+        seller = {"phone": "+2348011111111", "order_id": None, "purpose": "inbound"}
+        buyer = {"phone": "+2348022222222", "order_id": None, "purpose": "inbound"}
+        await run_tool(seller, "register_caller", {"name": "Emeka", "location": "Kaduna", "role": "seller"})
+        await run_tool(buyer, "register_caller", {"name": "Amina", "location": "Lagos", "role": "buyer"})
+        lid = (
+            await run_tool(
+                seller,
+                "create_listing",
+                {"crop": "Maize", "quantity_tonnes": 20, "asking_price": 500000, "min_price": 400000},
+            )
+        )["listing_id"]
+        return seller, buyer, lid
+
+    async def test_core_marketplace_privacy_and_dashboard(self):
+        unknown = {"phone": "+2348099999999", "order_id": None, "purpose": "inbound"}
+        self.assertIn("marketplace connecting farmers and buyers", build_greeting(unknown))
+        self.assertNotIn("automated assistant", call_context(unknown).lower())
+
+        seller, buyer, lid = await self._seed_market()
+        self.assertIn("Welcome back, Emeka!", call_context(seller))
+
+        # Listing validation & ownership
+        bad_min = await run_tool(
+            seller, "create_listing", {"crop": "Rice", "quantity_tonnes": 5, "asking_price": 300000, "min_price": 350000}
+        )
+        self.assertFalse(bad_min["ok"])
+        unauth_upd = await run_tool(buyer, "update_listing", {"listing_id": lid, "asking_price": 100000})
+        self.assertFalse(unauth_upd["ok"])
+        upd = await run_tool(seller, "update_listing", {"listing_id": lid, "asking_price": 490000, "quantity_tonnes": 12})
+        self.assertTrue(upd["ok"])
+
+        # Search filters by crop + qty and never reveals min_price or phone
+        hits = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity_tonnes": 5})
+        self.assertEqual(len(hits["results"]), 1)
+        self.assertNotIn("min_price", hits["results"][0])
+        self.assertNotIn("phone", hits["results"][0])
+        self.assertIn("negotiable", hits["note"].lower())
+
+        too_big = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity_tonnes": 50})
+        self.assertEqual(too_big["results"], [])
+
+        # Low offer rejected without leaking min_price
+        low = await run_tool(
+            buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 350000, "max_price": 390000}
+        )
+        self.assertFalse(low["ok"])
+        self.assertIn("no deal is possible", low["reason"])
+        self.assertNotIn("400000", low["reason"])
+
+        # Dashboard HTML + JSON + /voice missing order handling
+        self.assertEqual(self.client.get("/dashboard").status_code, 200)
+        self.assertIn("<Hangup/>", self.client.post("/voice?order_id=9999").text)
+
+    async def test_three_round_back_and_forth_and_sms_status(self):
+        seller, buyer, lid = await self._seed_market()
+        ord1 = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 400000, "max_price": 430000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+        f1 = {"phone": seller["phone"], "order_id": ord1, "purpose": "farmer_offer"}
+        b1 = {"phone": buyer["phone"], "order_id": ord1, "purpose": "buyer_counter"}
+
+        # Round 1 -> counter -> buyer_counter callback
+        r1 = await run_tool(f1, "farmer_price", {"price": 480000})
+        await asyncio.sleep(0.05)
+        self.assertEqual(r1["action"], "counter")
+        self.assertIn("purpose=buyer_counter", self.calls[-1]["url"])
+
+        # Duplicate guard during awaiting_buyer
+        n_before = len(self.calls)
+        dup = await run_tool(f1, "farmer_price", {"price": 470000})
+        self.assertEqual(dup["action"], "waiting_for_buyer")
+        self.assertEqual(len(self.calls), n_before)
+
+        # Buyer counters -> round 2 -> farmer_offer
+        br1 = await run_tool(b1, "buyer_reply", {"accept": False, "price": 425000})
+        await asyncio.sleep(0.05)
+        self.assertEqual(br1["action"], "call_farmer")
+        self.assertIn("purpose=farmer_offer", self.calls[-1]["url"])
+
+        # Round 2 -> counter -> buyer_counter
+        self.assertEqual((await run_tool(f1, "farmer_price", {"price": 460000}))["action"], "counter")
+        await asyncio.sleep(0.05)
+        self.assertIn("purpose=buyer_counter", self.calls[-1]["url"])
+
+        # Round 3 -> farmer asks above cap -> escalate -> buyer_result
+        self.assertEqual((await run_tool(b1, "buyer_reply", {"accept": False, "price": 435000}))["action"], "call_farmer")
+        await asyncio.sleep(0.05)
+        r3 = await run_tool(f1, "farmer_price", {"price": 455000})
+        await asyncio.sleep(0.05)
+        self.assertEqual(r3["action"], "escalate")
+        self.assertIn("purpose=buyer_result", self.calls[-1]["url"])
+
+        # 3x no-answer -> NGN SMS -> /sms-status undelivered surfaces in escalation queue
+        ord2 = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 400000, "max_price": 450000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+        f2 = {"phone": seller["phone"], "order_id": ord2, "purpose": "farmer_offer"}
+        self.assertEqual((await run_tool(f2, "farmer_price", {"price": 465000}))["action"], "counter")
+        await asyncio.sleep(0.05)
+        for attempt in (1, 2, 3):
+            res = self.client.post(
+                f"/twilio/status?order_id={ord2}&purpose=buyer_counter&attempt={attempt}",
+                data={"CallStatus": "no-answer", "CallSid": self.calls[-1]["sid"]},
+            )
+            self.assertEqual(res.status_code, 200)
+            await asyncio.sleep(0.05)
+        self.assertEqual(len(self.sms), 1)
+        self.assertIn("NGN 465,000/t", self.sms[0]["body"])
+        self.assertIn(f"/sms-status?order_id={ord2}", self.sms[0]["status_callback"])
+
+        self.assertEqual(
+            self.client.post(f"/sms-status?order_id={ord2}", data={"MessageStatus": "delivered"}).status_code, 204
+        )
+        self.assertEqual(config.store.get_order(ord2)["buyer_notify_status"], "delivered")
+        self.assertEqual(
+            self.client.post(
+                f"/sms-status?order_id={ord2}", data={"MessageStatus": "undelivered", "ErrorCode": "30006"}
+            ).status_code,
+            204,
+        )
+        self.assertEqual(config.store.get_order(ord2)["buyer_notify_status"], "sms_failed")
+        dash = self.client.get("/api/dashboard").json()
+        self.assertTrue(any(o["id"] == ord2 for o in dash["escalations"]))
+
+    async def test_resume_negotiation_and_order_logistics(self):
+        seller, buyer, lid = await self._seed_market()
+        stranger = {"phone": "+2348033333333", "order_id": None, "purpose": "inbound"}
+        await run_tool(stranger, "register_caller", {"name": "Tunde", "location": "Kano", "role": "buyer"})
+        oid = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 400000, "max_price": 450000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+
+        s_in = {"phone": seller["phone"], "order_id": None, "purpose": "inbound"}
+        self.assertIn("ongoing negotiation", build_greeting(s_in).lower())
+        self.assertFalse((await run_tool(stranger, "resume_negotiation", {"order_id": oid}))["ok"])
+        rs = await run_tool(s_in, "resume_negotiation", {"order_id": oid})
+        self.assertTrue(rs["ok"] and rs["your_turn"] and rs["next_tool"] == "farmer_price")
+
+        await run_tool(s_in, "farmer_price", {"price": 480000})
+        await asyncio.sleep(0.05)
+        b_in = {"phone": buyer["phone"], "order_id": None, "purpose": "inbound"}
+        self.assertIn("480,000 naira", build_greeting(b_in))
+        rb = await run_tool(b_in, "resume_negotiation", {"order_id": oid})
+        self.assertTrue(rb["ok"] and rb["next_tool"] == "buyer_reply")
+        acc = await run_tool(b_in, "buyer_reply", {"accept": True})
+        self.assertEqual(acc["action"], "accept")
+
+        # Pickup & payment confirmation (stranger blocked)
+        self.assertFalse((await run_tool(stranger, "set_order_logistics", {"order_id": oid, "pickup_date": "Fri"}))["ok"])
+        lg = await run_tool(
+            b_in,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Friday morning", "pickup_location": "Kaduna Market", "payment_method": "bank transfer"},
+        )
+        self.assertTrue(lg["ok"])
+        self.assertEqual(lg["payment_method"], "bank_transfer")
+        dash = self.client.get("/api/dashboard").json()
+        order_row = next(o for o in dash["orders"] if o["id"] == oid)
+        self.assertEqual(order_row["pickup_date"], "Friday morning")
+        self.assertEqual(order_row["pickup_location"], "Kaduna Market")
+        self.assertEqual(order_row["payment_method"], "bank_transfer")
+
+    async def test_duplicate_tool_replay_regression(self):
+        async def echoed_run_ended():
+            yield {"type": "content_streaming", "content": "Saved."}
+            yield {
+                "type": "run_ended",
+                "status": "completed",
+                "tool_calls": [
+                    {
+                        "id": "tc_dup",
+                        "type": "function",
+                        "function": {"name": "register_caller", "arguments": json.dumps({"name": "E", "location": "L", "role": "seller"})},
+                    }
+                ],
+            }
+
+        async def real_submit():
+            yield {
+                "type": "tool_submit_required",
+                "tool_calls": [
+                    {
+                        "id": "tc_real",
+                        "type": "function",
+                        "function": {"name": "register_caller", "arguments": json.dumps({"name": "E", "location": "L", "role": "seller"})},
+                    }
+                ],
+            }
+
+        s = {"call_sid": "CA_R", "pending_run": None, "first_token_ms": []}
+        st = {"first_sent": False, "chars": 0}
+        c1, _, _ = await relay.consume_stream(FakeWS(), s, echoed_run_ended(), st, 0.0, 1, 0.0)
+        self.assertEqual(c1, [])
+        c2, _, _ = await relay.consume_stream(FakeWS(), s, real_submit(), st, 0.0, 1, 0.0)
+        self.assertEqual([c.id for c in c2], ["tc_real"])
+
+    async def test_auto_greeting_and_thread_prewarm(self):
+        created = {"n": 0}
+
+        async def fake_create_thread(_asst_id):
+            created["n"] += 1
+            return SimpleNamespace(thread_id="thr_prewarm")
+
+        old_bb = config.bb
+        old_asst = config.ASSISTANT_ID
+        config.ASSISTANT_ID = "asst_1"
+        config.bb = SimpleNamespace(create_thread=fake_create_thread)
+        try:
+            config.store.upsert_user("+2348011111111", "Emeka", "Kaduna", "seller")
+            with self.client.websocket_connect("/ws") as ws:
+                ws.send_text(json.dumps({"type": "setup", "from": "+2348011111111", "callSid": "CA_PW"}))
+                msg = json.loads(ws.receive_text())
+                self.assertEqual(msg["type"], "text")
+                self.assertTrue(msg["last"])
+                self.assertIn("Welcome back, Emeka!", msg["token"])
+            await asyncio.sleep(0.05)
+            self.assertEqual(created["n"], 1)
+        finally:
+            config.bb = old_bb
+            config.ASSISTANT_ID = old_asst
+
+    async def test_startup_and_midcall_retries(self):
+        # 1. Mid-call 3-attempt retry
+        old_base = relay.LLM_RETRY_BASE_S
+        relay.LLM_RETRY_BASE_S = 0.0
+        try:
+            n = {"c": 0}
+
+            async def flaky():
+                n["c"] += 1
+                if n["c"] < 3:
+                    raise BackboardAPIError("Connection error")
+                return "ok"
+
+            self.assertEqual(await relay._retry_llm("add_message", "CA1", 1, flaky), "ok")
+            self.assertEqual(n["c"], 3)
+
+            n["c"] = 0
+
+            async def pay_err():
+                n["c"] += 1
+                raise RuntimeError("402 Payment Required")
+
+            with self.assertRaises(RuntimeError):
+                await relay._retry_llm("add_message", "CA1", 1, pay_err)
+            self.assertEqual(n["c"], 1)
+        finally:
+            relay.LLM_RETRY_BASE_S = old_base
+
+        # 2. Assistant startup retry
+        old_bb, old_asst = config.bb, config.ASSISTANT_ID
+        try:
+            calls = {"n": 0}
+
+            async def flaky_list(**_k):
+                calls["n"] += 1
+                if calls["n"] < 2:
+                    raise RuntimeError("bb timeout")
+                return []
+
+            async def fake_create(**_k):
+                return SimpleNamespace(assistant_id="asst_ok")
+
+            config.ASSISTANT_ID = None
+            config.bb = SimpleNamespace(list_assistants=flaky_list, create_assistant=fake_create)
+            self.assertTrue(await ensure_assistant(max_attempts=3, base_s=0))
+            self.assertEqual(config.ASSISTANT_ID, "asst_ok")
+        finally:
+            config.bb, config.ASSISTANT_ID = old_bb, old_asst
+
+    def test_postgres_store_pooler_cert_and_retry(self):
+        self.assertTrue(SCHEMA_PATH.exists())
+        captured = {}
+        attempts = {"n": 0}
+
+        class FakeTx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class FakeConn:
+            closed = False
+            broken = False
+
+            def transaction(self):
+                return FakeTx()
+
+            def execute(self, sql, params=None):
+                return SimpleNamespace(fetchone=lambda: {"n": 2})
+
+            def close(self):
+                self.closed = True
+
+        def fake_connect(url, **kwargs):
+            attempts["n"] += 1
+            captured["kwargs"] = kwargs
+            if attempts["n"] < 2:
+                raise RuntimeError("transient db error")
+            return FakeConn()
+
+        with patch("vox.postgres_store.psycopg.connect", side_effect=fake_connect):
+            pg = PostgresStore(
+                "postgresql://postgres.ref:pw@aws-0-eu-west-1.pooler.supabase.com:6543/postgres",
+                ssl_root_cert="certs/prod-ca-2021.crt",
+                startup_retries=3,
+                retry_base_s=0,
+            )
+            self.assertEqual(attempts["n"], 2)
+            self.assertIsNone(captured["kwargs"]["prepare_threshold"])
+            self.assertEqual(captured["kwargs"]["sslmode"], "verify-full")
+            self.assertEqual(captured["kwargs"]["sslrootcert"], "certs/prod-ca-2021.crt")
+            self.assertEqual(pg.count_users(), 2)
+            pg.close()
+
+        with self.assertRaises(RuntimeError):
+            create_store(database_url=None, backend="postgres")
+
+
+if __name__ == "__main__":
+    unittest.main()
