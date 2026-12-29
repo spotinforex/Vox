@@ -28,10 +28,7 @@ def _confirm_order(order: dict, rounds: int, final_price: float, history: list[d
         final_price=final_price,
         history=history,
     )
-    listing = config.store.get_listing(order["listing_id"])
-    if listing:
-        remaining = max(0.0, float(listing["quantity_tonnes"]) - float(order["quantity_tonnes"]))
-        config.store.update_listing(listing["id"], quantity_tonnes=remaining)
+    config.store.consume_listing_qty(order["listing_id"], float(order["quantity_tonnes"]))
     ev("order_confirmed", order_id=order["id"], rounds=rounds, final_price=final_price)
     return {"ok": True, "action": "accept", "price": final_price, "round": rounds}
 
@@ -45,6 +42,7 @@ def _escalate_order(order: dict, rounds: int, reason: str, history: list[dict], 
         escalated_at=time.time(),
         history=history,
     )
+    config.store.release_listing_qty(order["listing_id"], float(order["quantity_tonnes"]))
     ev("order_escalated", order_id=order["id"], rounds=rounds, **log_fields)
     return {"ok": True, "action": "escalate", "round": rounds}
 

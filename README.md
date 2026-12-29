@@ -5,7 +5,10 @@ A voice-based agricultural marketplace for farmers and buyers in Nigeria without
 ## Features
 
 - **Caller recognition & instant welcome greeting** — Recognizes returning callers by phone number and greets them immediately (0 ms LLM wait) while pre-warming the Backboard thread in the background.
-- **Voice registration & listings** — Consent-based caller onboarding, seller listing creation, and updates (`update_listing`) with ownership validation.
+- **Voice registration, profiles & listings** — Consent-based onboarding supporting `seller`, `buyer`, or `both` roles (`register_caller` / `update_profile`), listing create/update/cancel (`create_listing`, `update_listing`, `cancel_listing`), optional `grade` and `delivery_terms` (`farm_gate` / `seller_delivers`), and voice status lookup (`get_my_status`).
+- **Unit conversion for Nigerian markets** — Callers can quote quantities in `tonnes`, `kg`, `bags_100kg`, or `bags_50kg` (`vox/domain/units.py`); Vox converts them accurately to metric tonnes in code.
+- **Stock reservation & deal receipts** — Active orders reserve `reserved_tonnes` on the listing to prevent double-selling (released on cancel/escalation, consumed on confirmation). Once both price and delivery/payment terms are confirmed, Vox sends a concise GSM-7 `NGN` receipt SMS to **both** buyer and seller.
+- **Order cancellation & rate limiting** — Buyers can cancel pending/active orders before confirmation (`cancel_order`), and `VOX_MAX_ORDERS_PER_HOUR` (default `10`) limits outbound callback chains per phone number to protect Twilio credit.
 - **Privacy-safe buyer search** — Filters active listings by crop and requested quantity (top 3 cheapest) without exposing `min_price` or phone numbers.
 - **3-round price negotiation in code** — Deterministic pricing rules (`vox/domain/haggle.py`) alternate between seller (`farmer_offer`) and buyer (`buyer_counter`) callbacks for up to 3 rounds, then confirm or escalate.
 - **3-round delivery negotiation** — Once the price is confirmed, pickup date, pickup time, pickup location, and payment method (`cash_on_delivery`, `bank_transfer`, or `escrow`) are agreed through the same back-and-forth loop via `set_order_logistics`, escalating to a human operator if the buyer and seller still disagree after 3 rounds. See [Delivery & Payment Negotiation](#delivery--payment-negotiation).
@@ -110,7 +113,8 @@ Vox/
 │   ├── domain/
 │   │   ├── haggle.py                    # Deterministic negotiation state machine
 │   │   ├── prompts.py                   # BASE_PROMPT, build_greeting(), call_context()
-│   │   └── tools.py                     # Tool schemas & execution handlers
+│   │   ├── tools.py                     # Tool schemas & execution handlers
+│   │   └── units.py                     # Produce unit conversion (bags/kg -> tonnes)
 │   ├── services/
 │   │   ├── assistant.py                 # Backboard assistant bootstrap w/ retries
 │   │   ├── tasks.py                     # Background task tracking
@@ -136,7 +140,7 @@ Vox/
 2. **Configure `.env`** (see `.env.example`):
    - Required: `PUBLIC_HOST`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER`, `BACKBOARD_API_KEY`
    - Optional Postgres/Supabase: `DATABASE_URL`, `VOX_DB_BACKEND=postgres`, `VOX_DB_SSL_ROOT_CERT=certs/prod-ca-2021.crt`
-   - Optional LLM/voice: `VOX_LLM_PROVIDER`, `VOX_MODEL`, `VOX_LANGUAGE`, `VOX_STREAM`, `Eleven_labs_voice_id`, `VOX_SMS_FROM`
+   - Optional LLM/voice: `VOX_LLM_PROVIDER`, `VOX_MODEL`, `VOX_LANGUAGE`, `VOX_STREAM`, `Eleven_labs_voice_id`, `VOX_SMS_FROM`, `VOX_MAX_ORDERS_PER_HOUR`
    - If `DATABASE_URL` is omitted (`VOX_DB_BACKEND=auto`), Vox falls back to local SQLite (`vox.db`).
 3. **Database schema (optional)**: Tables are created automatically on startup, or you can run `supabase/schema.sql` in the Supabase SQL Editor. To import existing `vox.db` rows:
    ```powershell

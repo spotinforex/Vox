@@ -67,7 +67,9 @@ class FakeWS:
 
 class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        # Reset tables between test methods using a fresh SQLite file.
+        # Reset tables and rate limiter between test methods using a fresh SQLite file.
+        from vox.domain import tools as _tools
+        _tools._order_rate.clear()
         self._db_tmp = tempfile.TemporaryDirectory()
         self._old_store = config.store
         config.store = Store(str(Path(self._db_tmp.name) / "case.db"))
@@ -586,6 +588,102 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertEqual(len([m for m in self.sms if m["to"] == seller["phone"]]), 2)
         self.assertIn("delivery proposal", [m for m in self.sms if m["to"] == seller["phone"]][-1]["body"].lower())
+
+    async def test_units_dual_role_reservation_cancellations_receipt_and_rate_limit(self):
+        from vox.domain.units import to_tonnes
+
+        self.assertEqual(to_tonnes(20, "bags_100kg")[0], 2.0)
+        self.assertEqual(to_tonnes(40, "bags_50kg")[0], 2.0)
+        self.assertEqual(to_tonnes(500, "kg")[0], 0.5)
+        with self.assertRaises(ValueError):
+            to_tonnes(5, "buckets")
+
+        trader = {"phone": "+2348044444444", "order_id": None, "purpose": "inbound"}
+        buyer2 = {"phone": "+2348055555555", "order_id": None, "purpose": "inbound"}
+        await run_tool(trader, "register_caller", {"name": "Bola", "location": "Ibadan", "role": "seller"})
+        upd_p = await run_tool(trader, "update_profile", {"role": "both", "location": "Abeokuta"})
+        self.assertTrue(upd_p["ok"] and upd_p["user"]["role"] == "both" and upd_p["user"]["location"] == "Abeokuta")
+        await run_tool(buyer2, "register_caller", {"name": "Sadiq", "location": "Kano", "role": "buyer"})
+
+        # Create listing using 100kg bags (50 bags = 5 tonnes) + grade + delivery_terms
+        l_res = await run_tool(
+            trader,
+            "create_listing",
+            {
+                "crop": "Beans",
+                "quantity_tonnes": 50,
+                "unit": "bags_100kg",
+                "asking_price": 600000,
+                "min_price": 500000,
+                "grade": "dry",
+                "delivery_terms": "farm_gate",
+            },
+        )
+        self.assertTrue(l_res["ok"] and l_res["quantity_tonnes"] == 5.0)
+        lid = l_res["listing_id"]
+
+        # Place order for 4 tonnes -> reserves 4t, leaving only 1t available
+        o1 = await run_tool(
+            buyer2, "place_order", {"listing_id": lid, "quantity_tonnes": 4, "offer_price": 550000, "max_price": 580000}
+        )
+        await asyncio.sleep(0.05)
+        self.assertTrue(o1["ok"] and o1["reserved_tonnes"] == 4.0)
+        # Double-sell blocked because only 1t is unreserved
+        blocked = await run_tool(
+            trader, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 550000, "max_price": 580000}
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertIn("only 1 tonnes available", blocked["reason"])
+
+        # Cancelling order releases reserved 4t back to listing
+        c_ord = await run_tool(buyer2, "cancel_order", {"order_id": o1["order_id"]})
+        self.assertTrue(c_ord["ok"] and c_ord["status"] == "cancelled")
+        self.assertEqual(config.store.get_listing(lid)["reserved_tonnes"], 0.0)
+
+        # Status lookup returns listings and orders
+        st = await run_tool(trader, "get_my_status", {})
+        self.assertTrue(st["ok"] and len(st["listings"]) == 1)
+
+        # Deal confirmation receipt SMS sent to both buyer and seller
+        o2 = await run_tool(
+            buyer2, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 550000, "max_price": 580000}
+        )
+        await asyncio.sleep(0.05)
+        f_s = {"phone": trader["phone"], "order_id": o2["order_id"], "purpose": "farmer_offer"}
+        b_s = {"phone": buyer2["phone"], "order_id": o2["order_id"], "purpose": "buyer_logistics"}
+        self.assertEqual((await run_tool(f_s, "farmer_price", {"price": 550000}))["action"], "accept")
+        await asyncio.sleep(0.05)
+        await run_tool(
+            f_s, "set_order_logistics", {"order_id": o2["order_id"], "pickup_date": "Tuesday", "pickup_time": "9am", "payment_method": "bank_transfer"}
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual((await run_tool(b_s, "set_order_logistics", {"order_id": o2["order_id"], "accept": True}))["action"], "confirmed")
+        await asyncio.sleep(0.05)
+        receipts = [m for m in self.sms if "Vox Receipt #" in m["body"]]
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual({m["to"] for m in receipts}, {trader["phone"], buyer2["phone"]})
+
+        # Cancel listing blocks non-owner, works for owner
+        self.assertFalse((await run_tool(buyer2, "cancel_listing", {"listing_id": lid}))["ok"])
+        self.assertTrue((await run_tool(trader, "cancel_listing", {"listing_id": lid}))["status"] == "cancelled")
+
+        # Rate limiter blocks excess orders per hour
+        old_limit = config.MAX_ORDERS_PER_HOUR
+        config.MAX_ORDERS_PER_HOUR = 2
+        try:
+            l2 = (
+                await run_tool(
+                    trader, "create_listing", {"crop": "Yam", "quantity_tonnes": 10, "asking_price": 400000, "min_price": 300000}
+                )
+            )["listing_id"]
+            # buyer2 already placed 2 orders this hour (o1 and o2)
+            rate_hit = await run_tool(
+                buyer2, "place_order", {"listing_id": l2, "quantity_tonnes": 1, "offer_price": 350000, "max_price": 380000}
+            )
+            self.assertFalse(rate_hit["ok"])
+            self.assertIn("too many orders", rate_hit["reason"])
+        finally:
+            config.MAX_ORDERS_PER_HOUR = old_limit
 
 
 if __name__ == "__main__":

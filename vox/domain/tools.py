@@ -1,12 +1,29 @@
 """LLM tool schemas and execution handlers."""
 from __future__ import annotations
 
+import time
+from collections import defaultdict
 from typing import Any
 
 from vox import config
 from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
+from vox.domain.units import to_tonnes
 from vox.services.tasks import spawn_bg
-from vox.services.telephony import trigger_buyer_notification, trigger_farmer_callback
+from vox.services.telephony import send_deal_receipt_sms, trigger_buyer_notification, trigger_farmer_callback
+
+_order_rate: dict[str, list[float]] = defaultdict(list)
+
+
+def _check_order_rate_limit(phone: str) -> bool:
+    now = time.time()
+    cutoff = now - 3600.0
+    hits = [t for t in _order_rate[phone] if t >= cutoff]
+    if len(hits) >= config.MAX_ORDERS_PER_HOUR:
+        _order_rate[phone] = hits
+        return False
+    hits.append(now)
+    _order_rate[phone] = hits
+    return True
 
 TOOLS = [
     {
@@ -17,28 +34,46 @@ TOOLS = [
             "properties": {
                 "name": {"type": "string"},
                 "location": {"type": "string"},
-                "role": {"type": "string", "enum": ["seller", "buyer"]},
+                "role": {"type": "string", "enum": ["seller", "buyer", "both"]},
             },
             "required": ["name", "location", "role"],
         },
     },
     {
+        "name": "update_profile",
+        "description": "Update a registered caller's name, location, or role (seller, buyer, or both).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "location": {"type": "string"},
+                "role": {"type": "string", "enum": ["seller", "buyer", "both"]},
+            },
+        },
+    },
+    {
         "name": "create_listing",
-        "description": "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne.",
+        "description": (
+            "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne. "
+            "If the seller quotes bags or kg, pass unit (e.g. bags_100kg, bags_50kg, kg, tonnes) so Vox converts it to tonnes."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "crop": {"type": "string"},
                 "quantity_tonnes": {"type": "number"},
+                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
+                "grade": {"type": "string", "description": "Optional quality/grade e.g. dry, wet, sorted"},
+                "delivery_terms": {"type": "string", "enum": ["farm_gate", "seller_delivers"]},
             },
             "required": ["crop", "quantity_tonnes", "asking_price", "min_price"],
         },
     },
     {
         "name": "update_listing",
-        "description": "Update price or quantity on an existing listing owned by the calling seller, ONLY after reading back and getting a clear yes.",
+        "description": "Update price, quantity, grade, or delivery terms on an existing listing owned by the calling seller, ONLY after reading back and getting a clear yes.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -46,7 +81,18 @@ TOOLS = [
                 "quantity_tonnes": {"type": "number"},
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
+                "grade": {"type": "string"},
+                "delivery_terms": {"type": "string", "enum": ["farm_gate", "seller_delivers"]},
             },
+            "required": ["listing_id"],
+        },
+    },
+    {
+        "name": "cancel_listing",
+        "description": "Withdraw/cancel an existing listing owned by the calling seller after they confirm.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"listing_id": {"type": "integer"}},
             "required": ["listing_id"],
         },
     },
@@ -75,6 +121,7 @@ TOOLS = [
             "properties": {
                 "listing_id": {"type": "integer"},
                 "quantity_tonnes": {"type": "number"},
+                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
                 "offer_price": {"type": "number"},
                 "max_price": {"type": "number"},
             },
@@ -119,6 +166,20 @@ TOOLS = [
             "properties": {"order_id": {"type": "integer"}},
             "required": ["order_id"],
         },
+    },
+    {
+        "name": "cancel_order",
+        "description": "Cancel a buyer's pending or active order before it is confirmed. Releases reserved stock back to the listing.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"order_id": {"type": "integer"}},
+            "required": ["order_id"],
+        },
+    },
+    {
+        "name": "get_my_status",
+        "description": "Look up the calling user's own profile, active/recent listings, and active/recent orders.",
+        "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "set_order_logistics",
@@ -169,25 +230,52 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         cname = str(a.get("name", "")).strip()
         loc = str(a.get("location", "")).strip()
         role = str(a.get("role", "")).strip().lower()
-        if not cname or not loc or role not in ("seller", "buyer"):
-            return {"ok": False, "reason": "name, location, and role (seller or buyer) are required"}
+        if not cname or not loc or role not in ("seller", "buyer", "both"):
+            return {"ok": False, "reason": "name, location, and role (seller, buyer, or both) are required"}
         user = config.store.upsert_user(phone, cname, loc, role)
         return {"ok": True, "user": {"name": user["name"], "location": user["location"], "role": user["role"]}}
+
+    if name == "update_profile":
+        user = config.store.get_user(phone)
+        if not user:
+            return {"ok": False, "reason": "caller not registered"}
+        cname = str(a["name"]).strip() if a.get("name") else user["name"]
+        loc = str(a["location"]).strip() if a.get("location") else user["location"]
+        role = str(a["role"]).strip().lower() if a.get("role") else user["role"]
+        if role not in ("seller", "buyer", "both"):
+            return {"ok": False, "reason": "role must be seller, buyer, or both"}
+        updated = config.store.upsert_user(phone, cname, loc, role)
+        return {"ok": True, "user": {"name": updated["name"], "location": updated["location"], "role": updated["role"]}}
 
     if name == "create_listing":
         user = config.store.get_user(phone)
         if not user:
             return {"ok": False, "reason": "caller not registered"}
         crop = str(a.get("crop", "")).strip()
-        qty = _pos_float(a.get("quantity_tonnes"))
+        raw_qty = _pos_float(a.get("quantity_tonnes"))
         ask = _pos_float(a.get("asking_price"))
         min_p = _pos_float(a.get("min_price"))
-        if not crop or qty is None or ask is None or min_p is None:
+        if not crop or raw_qty is None or ask is None or min_p is None:
             return {"ok": False, "reason": "crop, positive quantity_tonnes, asking_price, and min_price are required"}
+        try:
+            qty, norm_unit = to_tonnes(raw_qty, a.get("unit"))
+        except ValueError as err:
+            return {"ok": False, "reason": str(err)}
         if min_p > ask:
             return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
-        listing = config.store.create_listing(phone, crop, user["location"], qty, ask, min_p)
-        return {"ok": True, "listing_id": listing["id"]}
+        grade = str(a["grade"]).strip() if a.get("grade") else None
+        delivery_terms = str(a["delivery_terms"]).strip().lower() if a.get("delivery_terms") else None
+        listing = config.store.create_listing(
+            phone,
+            crop,
+            user["location"],
+            qty,
+            ask,
+            min_p,
+            grade=grade,
+            delivery_terms=delivery_terms,
+        )
+        return {"ok": True, "listing_id": listing["id"], "quantity_tonnes": qty, "converted_from_unit": norm_unit}
 
     if name == "update_listing":
         user = config.store.get_user(phone)
@@ -227,15 +315,37 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if min_p > ask:
             return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
 
-        updated = config.store.update_listing(lid, quantity_tonnes=qty, asking_price=ask, min_price=min_p)
+        updated = config.store.update_listing(
+            lid,
+            quantity_tonnes=qty,
+            asking_price=ask,
+            min_price=min_p,
+            grade=str(a["grade"]).strip() if a.get("grade") else None,
+            delivery_terms=str(a["delivery_terms"]).strip().lower() if a.get("delivery_terms") else None,
+        )
         return {
             "ok": True,
             "listing_id": lid,
             "crop": updated["crop"],
             "quantity_tonnes": updated["quantity_tonnes"],
             "asking_price": updated["asking_price"],
+            "grade": updated.get("grade"),
+            "delivery_terms": updated.get("delivery_terms"),
             "status": updated["status"],
         }
+
+    if name == "cancel_listing":
+        try:
+            lid = int(a["listing_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid listing_id is required"}
+        listing = config.store.get_listing(lid)
+        if not listing:
+            return {"ok": False, "reason": "listing not found"}
+        if listing["phone"] != phone:
+            return {"ok": False, "reason": "you can only cancel your own listings"}
+        updated = config.store.update_listing(lid, status="cancelled")
+        return {"ok": True, "listing_id": lid, "status": updated["status"]}
 
     if name == "search_listings":
         crop = str(a.get("crop", "")).strip()
@@ -250,8 +360,10 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
                     "listing_id": l["id"],
                     "farmer": l.get("farmer_name") or "Farmer",
                     "location": l["location"],
-                    "quantity_tonnes": l["quantity_tonnes"],
+                    "quantity_tonnes": round(float(l["quantity_tonnes"]) - float(l.get("reserved_tonnes") or 0), 4),
                     "asking_price": l["asking_price"],
+                    "grade": l.get("grade"),
+                    "delivery_terms": l.get("delivery_terms"),
                 }
                 for l in hits
             ]
@@ -277,15 +389,22 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         listing = config.store.get_listing(lid)
         if not listing or listing["status"] != "active":
             return {"ok": False, "reason": "listing not available"}
-        qty = _pos_float(a.get("quantity_tonnes"))
+        if not _check_order_rate_limit(phone):
+            return {"ok": False, "reason": "too many orders placed in the past hour; please try again later"}
+        raw_qty = _pos_float(a.get("quantity_tonnes"))
         offer = _pos_float(a.get("offer_price"))
         max_price = _pos_float(a.get("max_price"))
-        if qty is None or offer is None or max_price is None:
+        if raw_qty is None or offer is None or max_price is None:
             return {"ok": False, "reason": "quantity_tonnes, offer_price, and max_price must be positive numbers"}
-        if qty > listing["quantity_tonnes"]:
+        try:
+            qty, _ = to_tonnes(raw_qty, a.get("unit"))
+        except ValueError as err:
+            return {"ok": False, "reason": str(err)}
+        available = max(0.0, float(listing["quantity_tonnes"]) - float(listing.get("reserved_tonnes") or 0))
+        if qty > available:
             return {
                 "ok": False,
-                "reason": f"only {listing['quantity_tonnes']} tonnes available on this listing",
+                "reason": f"only {available:g} tonnes available on this listing",
             }
         if offer > max_price:
             return {"ok": False, "reason": "offer_price cannot exceed max_price"}
@@ -293,9 +412,61 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             # Never reveal the seller's min_price.
             return {"ok": False, "reason": "no deal is possible at that price"}
 
+        config.store.reserve_listing_qty(lid, qty)
         order = config.store.create_order(lid, phone, qty, offer, max_price)
         trigger_farmer_callback(order["id"], purpose="farmer_offer")
-        return {"ok": True, "order_id": order["id"], "status": "calling_farmer"}
+        return {"ok": True, "order_id": order["id"], "status": "calling_farmer", "reserved_tonnes": qty}
+
+    if name == "cancel_order":
+        try:
+            oid = int(a["order_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid order_id is required"}
+        order = config.store.get_order(oid)
+        if not order:
+            return {"ok": False, "reason": "order not found"}
+        if order.get("buyer_phone") != phone:
+            return {"ok": False, "reason": "only the buyer can cancel their own order"}
+        if order["status"] not in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating"):
+            return {"ok": False, "reason": f"cannot cancel order with status {order['status']}"}
+        config.store.update_order(oid, status="cancelled")
+        config.store.release_listing_qty(order["listing_id"], float(order["quantity_tonnes"]))
+        return {"ok": True, "order_id": oid, "status": "cancelled"}
+
+    if name == "get_my_status":
+        user = config.store.get_user(phone)
+        if not user:
+            return {"ok": False, "reason": "caller not registered"}
+        listings = config.store.get_listings_by_phone(phone)[:10]
+        orders = config.store.list_orders_for_phone(phone, limit=10)
+        return {
+            "ok": True,
+            "user": {"name": user["name"], "location": user["location"], "role": user["role"]},
+            "listings": [
+                {
+                    "listing_id": l["id"],
+                    "crop": l["crop"],
+                    "available_tonnes": max(0.0, float(l["quantity_tonnes"]) - float(l.get("reserved_tonnes") or 0)),
+                    "reserved_tonnes": float(l.get("reserved_tonnes") or 0),
+                    "asking_price": l["asking_price"],
+                    "status": l["status"],
+                }
+                for l in listings
+            ],
+            "orders": [
+                {
+                    "order_id": o["id"],
+                    "crop": o["crop"],
+                    "quantity_tonnes": o["quantity_tonnes"],
+                    "status": o["status"],
+                    "logistics_status": o.get("logistics_status"),
+                    "round": o["rounds"],
+                    "final_price": o["final_price"],
+                    "my_role": o.get("my_role"),
+                }
+                for o in orders
+            ],
+        }
 
     if name == "farmer_price":
         if not s.get("order_id") or s.get("purpose") != "farmer_offer":
@@ -457,6 +628,8 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         elif action == "call_farmer":
             trigger_farmer_callback(oid, purpose="farmer_logistics")
         elif action in ("confirmed", "escalate"):
+            if action == "confirmed":
+                spawn_bg(send_deal_receipt_sms(oid))
             # Notify the other party of the final delivery/payment outcome.
             if actor == "farmer":
                 trigger_buyer_notification(oid, purpose="buyer_logistics")

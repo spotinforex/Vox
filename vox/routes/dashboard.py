@@ -13,15 +13,21 @@ router = APIRouter()
 
 
 def _serialize_listing(l: dict) -> dict:
+    qty = float(l["quantity_tonnes"])
+    reserved = float(l.get("reserved_tonnes") or 0.0)
     return {
         "id": l["id"],
         "crop": l["crop"],
         "farmer_name": l.get("farmer_name") or "Unknown",
         "farmer_phone": mask(l.get("phone")),
         "location": l["location"],
-        "quantity_tonnes": l["quantity_tonnes"],
+        "quantity_tonnes": qty,
+        "reserved_tonnes": reserved,
+        "available_tonnes": max(0.0, round(qty - reserved, 4)),
         "asking_price": l["asking_price"],
         "min_price": l["min_price"],
+        "grade": l.get("grade"),
+        "delivery_terms": l.get("delivery_terms"),
         "status": l["status"],
         "updated_at": l["updated_at"],
     }
