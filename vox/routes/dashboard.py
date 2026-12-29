@@ -68,7 +68,9 @@ async def api_dashboard():
         "active_listings": sum(1 for l in listings if l["status"] == "active"),
         "total_orders": len(orders),
         "confirmed_orders": sum(1 for o in orders if o["status"] == "confirmed"),
-        "active_orders": sum(1 for o in orders if o["status"] in ("pending", "calling", "negotiating")),
+        "active_orders": sum(
+            1 for o in orders if o["status"] in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating")
+        ),
         "escalated_orders": len(escalations),
         "updated_at": round(time.time(), 3),
     }

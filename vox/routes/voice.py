@@ -69,7 +69,7 @@ async def twilio_status(
     if not order:
         return {"ok": False, "reason": "order not found"}
 
-    if purpose == "buyer_result":
+    if purpose in ("buyer_result", "buyer_counter"):
         if call_sid and order.get("buyer_call_sid") and call_sid != order["buyer_call_sid"]:
             return {"ok": True, "ignored": "stale call_sid"}
         config.store.update_order(order_id, buyer_last_status=call_status)
@@ -77,20 +77,39 @@ async def twilio_status(
             if order["buyer_notify_status"] in ("delivered", "sms_sent"):
                 return {"ok": True}
             if attempt < config.MAX_CALL_ATTEMPTS:
-                spawn_bg(call_buyer(order_id, attempt=attempt + 1, delay_s=config.RETRY_BACKOFF_BASE_S * attempt))
+                spawn_bg(
+                    call_buyer(
+                        order_id,
+                        attempt=attempt + 1,
+                        delay_s=config.RETRY_BACKOFF_BASE_S * attempt,
+                        purpose=purpose,
+                    )
+                )
             else:
-                spawn_bg(send_buyer_sms(order_id))
+                spawn_bg(send_buyer_sms(order_id, purpose=purpose))
         elif call_status == "completed" and order["buyer_answered"]:
             config.store.update_order(order_id, buyer_notify_status="delivered")
         return {"ok": True}
 
-    # farmer_offer callback status
+    # farmer_offer / farmer_result callback status
     if call_sid and order.get("farmer_call_sid") and call_sid != order["farmer_call_sid"]:
         return {"ok": True, "ignored": "stale call_sid"}
     config.store.update_order(order_id, farmer_last_status=call_status)
-    if call_status in config.NO_ANSWER_STATUSES and order["status"] in ("pending", "calling") and not order["farmer_answered"]:
+    if (
+        purpose == "farmer_offer"
+        and call_status in config.NO_ANSWER_STATUSES
+        and order["status"] in ("pending", "calling", "calling_farmer")
+        and not order["farmer_answered"]
+    ):
         if attempt < config.MAX_CALL_ATTEMPTS:
-            spawn_bg(call_farmer(order_id, attempt=attempt + 1, delay_s=config.RETRY_BACKOFF_BASE_S * attempt))
+            spawn_bg(
+                call_farmer(
+                    order_id,
+                    attempt=attempt + 1,
+                    delay_s=config.RETRY_BACKOFF_BASE_S * attempt,
+                    purpose=purpose,
+                )
+            )
         else:
             escalate_farmer_unreachable(
                 order_id,

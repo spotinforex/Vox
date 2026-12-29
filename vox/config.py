@@ -32,6 +32,7 @@ LANGUAGE = os.getenv("VOX_LANGUAGE", "en-US")  # try en-NG; see ConversationRela
 LOG_FILE = os.getenv("VOX_LOG_FILE", "vox_events.jsonl")
 DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("SUPABASE_DB_URL")
 DB_BACKEND = os.getenv("VOX_DB_BACKEND", "auto")  # auto | postgres | sqlite
+DB_SSL_ROOT_CERT = os.getenv("VOX_DB_SSL_ROOT_CERT") or os.getenv("PGSSLROOTCERT")
 DB_PATH = os.getenv("VOX_DB_PATH", "vox.db")
 STREAM = os.getenv("VOX_STREAM", "1") == "1"
 VOICE = os.getenv("Eleven_labs_voice_id")
@@ -39,6 +40,8 @@ VOICE = os.getenv("Eleven_labs_voice_id")
 MAX_TOOL_ROUNDS = 4
 MAX_CALL_ATTEMPTS = 3  # 1 initial call + 2 retries
 RETRY_BACKOFF_BASE_S = float(os.getenv("VOX_RETRY_BACKOFF_S", "2.0"))
+STARTUP_RETRIES = max(1, int(os.getenv("VOX_STARTUP_RETRIES", "5")))
+STARTUP_RETRY_BASE_S = float(os.getenv("VOX_STARTUP_RETRY_BASE_S", "1.5"))
 NO_ANSWER_STATUSES = {"no-answer", "busy", "failed", "canceled"}
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -46,5 +49,10 @@ DASHBOARD_HTML = STATIC_DIR / "dashboard.html"
 
 twilio = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 bb = BackboardClient(api_key=BACKBOARD_API_KEY, timeout=20)
-store = create_store(database_url=DATABASE_URL, db_path=DB_PATH, backend=DB_BACKEND)
+store = create_store(
+    database_url=DATABASE_URL,
+    db_path=DB_PATH,
+    backend=DB_BACKEND,
+    ssl_root_cert=DB_SSL_ROOT_CERT,
+)
 ASSISTANT_ID: str | None = None

@@ -360,7 +360,12 @@ class Store:
             return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
 
 
-def create_store(database_url: str | None = None, db_path: str | None = None, backend: str = "auto"):
+def create_store(
+    database_url: str | None = None,
+    db_path: str | None = None,
+    backend: str = "auto",
+    ssl_root_cert: str | None = None,
+):
     """Create PostgresStore when DATABASE_URL is configured; otherwise fall back to local SQLite."""
     mode = (backend or "auto").strip().lower()
     if mode not in ("auto", "postgres", "sqlite"):
@@ -370,6 +375,6 @@ def create_store(database_url: str | None = None, db_path: str | None = None, ba
     if mode != "sqlite" and database_url:
         from vox.postgres_store import PostgresStore
 
-        return PostgresStore(database_url)
+        return PostgresStore(database_url, ssl_root_cert=ssl_root_cert)
     return Store(db_path)
 

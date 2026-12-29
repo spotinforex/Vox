@@ -10,9 +10,10 @@ from backboard import BackboardAPIError, ToolCall
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from vox import config
-from vox.domain.prompts import call_context
+from vox.domain.prompts import build_greeting, call_context
 from vox.domain.tools import run_tool
 from vox.logging_utils import ev, mask, ms
+from vox.services.assistant import ensure_assistant
 from vox.services.tasks import spawn_bg, t_created_mono
 
 router = APIRouter()
@@ -101,6 +102,45 @@ async def consume_stream(ws: WebSocket, s: dict, events, state: dict, t_prompt: 
     return calls, ttft, usage
 
 
+LLM_TURN_RETRIES = 3
+LLM_RETRY_BASE_S = 0.4
+
+
+def _is_retryable_llm_error(err: Exception) -> bool:
+    if isinstance(err, asyncio.CancelledError):
+        return False
+    msg = repr(err).lower()
+    if any(code in msg for code in ("402", "payment required", "401", "403", "400", "invalid api key")):
+        return False
+    return isinstance(err, (BackboardAPIError, OSError, asyncio.TimeoutError)) or any(
+        tok in msg for tok in ("connection", "timeout", "502", "503", "504", "500", "temporarily unavailable")
+    )
+
+
+async def _retry_llm(op: str, sid: str | None, turn: int, fn, can_retry=None):
+    for attempt in range(1, LLM_TURN_RETRIES + 1):
+        try:
+            return await fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            allow = (can_retry() if can_retry else True) and _is_retryable_llm_error(err)
+            if not allow or attempt >= LLM_TURN_RETRIES:
+                raise
+            delay = LLM_RETRY_BASE_S * attempt
+            ev(
+                "llm_retry",
+                call_sid=sid,
+                turn=turn,
+                op=op,
+                attempt=attempt,
+                max_attempts=LLM_TURN_RETRIES,
+                delay_s=delay,
+                error=repr(err)[:300],
+            )
+            await asyncio.sleep(delay)
+
+
 async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn: int) -> None:
     sid = s["call_sid"]
     if s["pending_run"]:  # a previous turn was cancelled mid-run (cancel_run is idempotent)
@@ -112,11 +152,23 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
             ev("cancel_run_error", call_sid=sid, turn=turn, ms=ms(t0), error=repr(e)[:300])
         s["pending_run"] = None
     if not s["thread_id"]:
+        if not config.ASSISTANT_ID:
+            ready = await ensure_assistant(max_attempts=2, base_s=0.5)
+            if not ready:
+                raise RuntimeError("LLM assistant is temporarily unavailable")
         t0 = time.perf_counter()
-        thread = await config.bb.create_thread(config.ASSISTANT_ID)
+        thread = await _retry_llm(
+            "create_thread",
+            sid,
+            turn,
+            lambda: config.bb.create_thread(config.ASSISTANT_ID),
+        )
         s["thread_id"] = str(thread.thread_id)
         ev("create_thread", call_sid=sid, ms=ms(t0))
-        user_text = f"{call_context(s)}\n\n{user_text}"
+        ctx = call_context(s)
+        if s.get("auto_greeted"):
+            ctx += f'\n(You ALREADY opened the call by saying: "{s["auto_greeted"]}". Do NOT greet again—continue directly from the caller\'s reply below.)'
+        user_text = f"{ctx}\n\n{user_text}"
     if s["heard"] is not None:
         user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
         s["heard"] = None
@@ -127,19 +179,24 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         rounds += 1
         t_req = time.perf_counter()
         tid = s["thread_id"]
-        if config.STREAM:
-            if outputs is None:
-                events = await config.bb.add_message(
-                    thread_id=tid,
-                    content=user_text,
-                    llm_provider=config.PROVIDER,
-                    model_name=config.MODEL,
-                    stream=True,
-                )
-            else:
-                events = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=True)
-            calls, ttft, usage = await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
-        else:
+        op_name = "add_message" if outputs is None else "submit_tool_outputs"
+
+        async def _call_round():
+            if config.STREAM:
+                if outputs is None:
+                    events = await config.bb.add_message(
+                        thread_id=tid,
+                        content=user_text,
+                        llm_provider=config.PROVIDER,
+                        model_name=config.MODEL,
+                        stream=True,
+                    )
+                else:
+                    events = await config.bb.submit_tool_outputs_simple(
+                        thread_id=tid, tool_outputs=outputs, stream=True
+                    )
+                return await consume_stream(ws, s, events, state, t_prompt, turn, t_req)
+
             if outputs is None:
                 resp = await config.bb.add_message(
                     thread_id=tid,
@@ -149,14 +206,27 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
                     stream=False,
                 )
             else:
-                resp = await config.bb.submit_tool_outputs_simple(thread_id=tid, tool_outputs=outputs, stream=False)
-            calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
-            if calls and resp.run_id:
+                resp = await config.bb.submit_tool_outputs_simple(
+                    thread_id=tid, tool_outputs=outputs, stream=False
+                )
+            r_calls = (resp.tool_calls or []) if resp.status == "REQUIRES_ACTION" else []
+            if r_calls and resp.run_id:
                 s["pending_run"] = resp.run_id
-            usage = {"input_tokens": msg_field(resp, "input_tokens"), "output_tokens": msg_field(resp, "output_tokens")}
-            ttft = None
+            r_usage = {
+                "input_tokens": msg_field(resp, "input_tokens"),
+                "output_tokens": msg_field(resp, "output_tokens"),
+            }
             if resp.content:
                 await emit(ws, s, resp.content, state, t_prompt, turn)
+            return r_calls, None, r_usage
+
+        calls, ttft, usage = await _retry_llm(
+            op_name,
+            sid,
+            turn,
+            _call_round,
+            can_retry=lambda: not state["first_sent"],
+        )
         ev(
             "llm_round",
             call_sid=sid,
@@ -182,7 +252,15 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
             t_tool = time.perf_counter()
             out = await run_tool(s, tc.function.name, tc.function.parsed_arguments)
             tools_used.append(tc.function.name)
-            ev("tool", call_sid=sid, turn=turn, name=tc.function.name, ms=ms(t_tool), ok=out.get("ok"))
+            ev(
+                "tool",
+                call_sid=sid,
+                turn=turn,
+                name=tc.function.name,
+                ms=ms(t_tool),
+                ok=out.get("ok"),
+                reason=out.get("reason") if out.get("ok") is False else None,
+            )
             outputs.append({"tool_call_id": tc.id, "output": json.dumps(out)})
 
     if state["chars"] == 0:
@@ -247,6 +325,7 @@ async def ws_endpoint(ws: WebSocket):
                     "task": None,
                     "turn": 0,
                     "mishear_count": 0,
+                    "auto_greeted": None,
                     "t_start": time.perf_counter(),
                     "t_turn": None,
                     "t_last_done": None,
@@ -254,11 +333,11 @@ async def ws_endpoint(ws: WebSocket):
                 }
                 fields = {}
                 if oid:
-                    if purpose == "farmer_offer":
+                    if purpose in ("farmer_offer", "farmer_result"):
                         config.store.update_order(s["order_id"], farmer_answered=True)
                         if s["order_id"] in t_created_mono:
                             fields["ring_to_connect_ms"] = ms(t_created_mono.pop(s["order_id"]))
-                    elif purpose == "buyer_result":
+                    elif purpose in ("buyer_result", "buyer_counter"):
                         config.store.update_order(s["order_id"], buyer_answered=True, buyer_notify_status="delivered")
                 ev(
                     "call_setup",
@@ -268,9 +347,11 @@ async def ws_endpoint(ws: WebSocket):
                     caller=mask(s["phone"]),
                     **fields,
                 )
-                s["task"] = spawn_bg(
-                    respond(ws, s, "(The call just connected. Greet the caller.)", time.perf_counter())
-                )
+                greeting = build_greeting(s)
+                s["auto_greeted"] = greeting
+                await send_text(ws, greeting, True)
+                s["t_last_done"] = time.perf_counter()
+                ev("auto_greeting", call_sid=s["call_sid"], purpose=purpose, chars=len(greeting))
             elif kind == "prompt" and s:
                 t = time.perf_counter()
                 gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
