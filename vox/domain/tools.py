@@ -108,6 +108,18 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "resume_negotiation",
+        "description": (
+            "Attach an inbound caller back into their ongoing negotiation loop when they choose to continue it. "
+            "Returns a full recap of where the negotiation stopped so you can continue with farmer_price (seller) or buyer_reply (buyer)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"order_id": {"type": "integer"}},
+            "required": ["order_id"],
+        },
+    },
 ]
 
 # Backboard takes OpenAI-style tool definitions
@@ -289,5 +301,67 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         elif action == "call_farmer":
             trigger_farmer_callback(order["id"], purpose="farmer_offer")
         return result
+
+    if name == "resume_negotiation":
+        try:
+            oid = int(a["order_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "reason": "valid order_id is required"}
+        order = config.store.get_order(oid)
+        if not order:
+            return {"ok": False, "reason": "order not found"}
+        if order["status"] not in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating"):
+            return {"ok": False, "reason": f"order is already {order['status']}"}
+        is_seller = order.get("farmer_phone") == phone
+        is_buyer = order.get("buyer_phone") == phone
+        if not (is_seller or is_buyer):
+            return {"ok": False, "reason": "you are not part of this negotiation"}
+
+        waiting_on = "buyer" if order["status"] == "awaiting_buyer" else "seller"
+        your_role = "seller" if is_seller else "buyer"
+
+        last_fp = None
+        for entry in reversed(order.get("history") or []):
+            if entry.get("farmer_price") is not None:
+                last_fp = entry["farmer_price"]
+                break
+
+        history_summary = [
+            {
+                "round": h.get("round"),
+                "actor": h.get("actor"),
+                "price": h.get("farmer_price") if h.get("actor") == "farmer" else h.get("buyer_price"),
+                "action": h.get("action"),
+            }
+            for h in (order.get("history") or [])[-3:]
+        ]
+
+        # Attach this live call session into the negotiation loop.
+        s["order_id"] = oid
+        if is_seller:
+            s["purpose"] = "farmer_offer"
+            config.store.update_order(oid, farmer_answered=True)
+            next_tool = "farmer_price" if waiting_on == "seller" else None
+        else:
+            s["purpose"] = "buyer_counter"
+            config.store.update_order(oid, buyer_answered=True, buyer_notify_status="delivered")
+            next_tool = "buyer_reply" if waiting_on == "buyer" else None
+
+        return {
+            "ok": True,
+            "order_id": oid,
+            "crop": order["crop"],
+            "quantity_tonnes": order["quantity_tonnes"],
+            "status": order["status"],
+            "round": order["rounds"],
+            "max_rounds": 3,
+            "your_role": your_role,
+            "waiting_on": waiting_on,
+            "your_turn": waiting_on == your_role,
+            "current_offer": order["offer"],
+            "last_farmer_price": last_fp,
+            "history_summary": history_summary,
+            "next_tool": next_tool,
+        }
 
     return {"ok": False, "reason": "unknown tool"}

@@ -441,6 +441,28 @@ class PostgresStore:
 
         return self._run(_op)  # type: ignore[return-value]
 
+    def get_active_orders_for_phone(self, phone: str, limit: int = 5) -> list[dict[str, Any]]:
+        def _op(conn):
+            rows = conn.execute(
+                f"""
+                {self._ORDER_SELECT}
+                WHERE o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                  AND (o.buyer_phone = %s OR l.phone = %s)
+                ORDER BY o.updated_at DESC, o.id DESC
+                LIMIT %s
+                """,
+                (phone, phone, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = self._decode_order(r)
+                if d:
+                    d["my_role"] = "seller" if d.get("farmer_phone") == phone else "buyer"
+                    out.append(d)
+            return out
+
+        return self._run(_op)  # type: ignore[return-value]
+
     def list_all_orders(self) -> list[dict[str, Any]]:
         def _op(conn):
             rows = conn.execute(f"{self._ORDER_SELECT} ORDER BY o.updated_at DESC, o.id DESC").fetchall()

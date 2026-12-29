@@ -341,6 +341,34 @@ class Store:
             ).fetchall()
             return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
 
+    def get_active_orders_for_phone(self, phone: str, limit: int = 5) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT o.*,
+                       l.crop, l.location AS listing_location, l.phone AS farmer_phone,
+                       l.asking_price, l.min_price,
+                       fu.name AS farmer_name,
+                       bu.name AS buyer_name, bu.location AS buyer_location
+                FROM orders o
+                JOIN listings l ON l.id = o.listing_id
+                LEFT JOIN users fu ON fu.phone = l.phone
+                LEFT JOIN users bu ON bu.phone = o.buyer_phone
+                WHERE o.status IN ('pending', 'calling', 'calling_farmer', 'awaiting_buyer', 'negotiating')
+                  AND (o.buyer_phone = ? OR l.phone = ?)
+                ORDER BY o.updated_at DESC, o.id DESC
+                LIMIT ?
+                """,
+                (phone, phone, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = self._decode_order(r)
+                if d:
+                    d["my_role"] = "seller" if d.get("farmer_phone") == phone else "buyer"
+                    out.append(d)
+            return out
+
     def list_all_orders(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
