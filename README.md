@@ -9,8 +9,8 @@ A voice-based agricultural marketplace for farmers and buyers in Nigeria without
 - **Privacy-safe buyer search** — Filters active listings by crop and requested quantity (top 3 cheapest) without exposing `min_price` or phone numbers.
 - **3-round price negotiation in code** — Deterministic pricing rules (`vox/domain/haggle.py`) alternate between seller (`farmer_offer`) and buyer (`buyer_counter`) callbacks for up to 3 rounds, then confirm or escalate.
 - **3-round delivery negotiation** — Once the price is confirmed, pickup date, pickup time, pickup location, and payment method (`cash_on_delivery`, `bank_transfer`, or `escrow`) are agreed through the same back-and-forth loop via `set_order_logistics`, escalating to a human operator if the buyer and seller still disagree after 3 rounds. See [Delivery & Payment Negotiation](#delivery--payment-negotiation).
-- **Resume missed negotiations** — Returning buyers or sellers with an active negotiation are greeted with a recap and asked whether to continue (`resume_negotiation`) or start something new.
-- **Retries & SMS fallback** — Outbound calls retry up to 3 times before sending a GSM-7 `NGN` SMS with delivery tracking (`POST /sms-status`) and operator alerting.
+- **Resume missed orders & negotiations** — Returning buyers or sellers with an active price or delivery negotiation — or sellers who missed a buyer's order after 3 failed calls (`callback_failed`) — are greeted with a recap and asked whether to continue (`resume_negotiation`) or buy/sell something new.
+- **Retries & SMS fallback (buyer & seller)** — Every outbound call retries up to 3 times; if a buyer **or** seller is still unreachable, Vox sends a GSM-7 `NGN` SMS with delivery tracking (`POST /sms-status?recipient=buyer|farmer`) and operator alerting.
 - **Resilient startup & mid-call retries** — Exponential-backoff retries for Postgres/Supabase, Backboard assistant initialization, and transient mid-call LLM connection errors, plus a 2-second latency filler.
 - **Read-only operator dashboard** — Auto-refreshing single-screen view at `/dashboard` showing KPIs, Escalation Queue (price and delivery escalations, including failed SMS), Orders with negotiation trails and pickup/payment details, and Listings.
 - **Latency logging** — Structured JSON-line events in `vox_events.jsonl` with a CLI summary script (`latency_report.py`).
@@ -31,10 +31,10 @@ Delivery date, time, location, and payment method use the same 3-round back-and-
 1. After price is confirmed, either party proposes delivery terms via `set_order_logistics` (`pickup_date`, `pickup_time`, `pickup_location`, `payment_method`).
 2. Vox automatically calls the other party (`purpose=buyer_logistics` or `purpose=farmer_logistics`) with the exact proposed date, time, location, and payment method.
 3. The other party can:
-   - **Accept** (`accept=true`) → marks `logistics_status="confirmed"`, logs `logistics_confirmed`, and calls the proposer back with the confirmation.
-   - **Counter** (provide a new date, time, location, or payment method) → increments `logistics_rounds`, prevents duplicate calls in the same round (`waiting_for_buyer` / `waiting_for_farmer`), and calls the other party back.
+   - **Accept** (`accept=true`) → only honored when it is the receiving party's turn and **no** terms were changed; marks `logistics_status="confirmed"`, logs `logistics_confirmed`, and calls the proposer back with the confirmation.
+   - **Counter** (provide a new date, time, location, or payment method) → always treated as a counter-proposal (even if `accept=true` is passed alongside changed terms), increments `logistics_rounds`, prevents duplicate calls in the same round (`waiting_for_buyer` / `waiting_for_farmer`), and calls the other party back.
 4. **Escalation after 3 rounds:** if terms are still countered once `logistics_rounds >= 3`, `logistics_status` becomes `"escalated"`, `escalation_reason` is recorded, the other party is notified, and the order surfaces in the operator dashboard's Escalation Queue.
-5. **SMS fallback:** if a buyer misses a `buyer_logistics` call 3 times, the fallback SMS shares the proposed date, time, payment method, and round number.
+5. **SMS fallback:** if either the buyer or the seller misses a delivery call (`buyer_logistics` / `farmer_logistics`) 3 times, the fallback SMS shares the proposed date, time, payment method, and round number.
 
 ```mermaid
 flowchart TD
@@ -82,16 +82,16 @@ sequenceDiagram
     App->>Twilio: calls.create (farmer_offer / buyer_counter / buyer_logistics / farmer_logistics / results)
     Twilio->>App: POST /twilio/status (no-answer / busy / failed -> retry x2)
 
-    Note over App,Twilio: SMS fallback after 3 missed buyer calls
+    Note over App,Twilio: SMS fallback after 3 missed buyer or seller calls
     App->>Twilio: messages.create (GSM-7 NGN SMS)
-    Twilio->>App: POST /sms-status (delivered / undelivered + ErrorCode)
+    Twilio->>App: POST /sms-status?recipient=buyer|farmer (delivered / undelivered + ErrorCode)
 ```
 
 - **Programmable Voice (`POST /voice`)** — Answers inbound calls and outbound callbacks, returning TwiML that hands the call off to ConversationRelay (optionally configured with an ElevenLabs voice via `Eleven_labs_voice_id`).
 - **ConversationRelay WebSocket (`/ws`)** — Handles real-time speech-to-text and text-to-speech over a single WebSocket, streams partial LLM replies token by token for low latency, and forwards `interrupt` events so callers can barge in naturally.
 - **Outbound Callbacks (`twilio.calls.create`)** — Drives the 3-round ping-pong negotiation loops. Price negotiation uses `farmer_offer`, `buyer_counter`, `buyer_result`, and `farmer_result`; delivery terms add `buyer_logistics` and `farmer_logistics`.
-- **Call Status Tracking (`POST /twilio/status`)** — Watches for `no-answer`, `busy`, `failed`, or `canceled` to trigger up to 2 automatic retries, escalate unreachable sellers, or fall back to SMS for buyers.
-- **SMS Fallback & Delivery Reports (`POST /sms-status`)** — Sends concise GSM-7 `NGN` updates after 3 missed buyer calls (from `VOX_SMS_FROM` or `TWILIO_NUMBER`), including missed `buyer_logistics` calls, where the message carries the proposed date, time, payment method, and round number. Twilio posts real carrier outcomes (`delivered`, `undelivered`, `failed`) and `ErrorCode` values back to `/sms-status`; failed deliveries log `operator_alert` and surface in the dashboard Escalation Queue.
+- **Call Status Tracking (`POST /twilio/status`)** — Watches for `no-answer`, `busy`, `failed`, or `canceled` to trigger up to 2 automatic retries across all buyer and seller callbacks. After 3 failed attempts, `farmer_offer` escalates (`callback_failed`), sends the seller an SMS, and notifies the buyer; every other callback sends an SMS directly to the unreachable party.
+- **SMS Fallback & Delivery Reports (`POST /sms-status`)** — Sends concise GSM-7 `NGN` updates after 3 missed buyer **or** seller calls (from `VOX_SMS_FROM` or `TWILIO_NUMBER`), covering missed offers, counter-offers, delivery proposals, and final results. Twilio posts real carrier outcomes (`delivered`, `undelivered`, `failed`) and `ErrorCode` values back to `/sms-status?order_id=...&recipient=buyer|farmer`; failed deliveries log `operator_alert` (and buyer SMS failures surface in the dashboard Escalation Queue).
 
 ## Project Structure
 
@@ -99,6 +99,8 @@ sequenceDiagram
 Vox/
 ├── main.py                              # Thin ASGI entry point (`uvicorn main:app`)
 ├── latency_report.py                    # Latency summary CLI for vox_events.jsonl
+├── Dockerfile                           # Production container build (non-root, uv)
+├── .dockerignore                        # Docker build context exclusions
 ├── vox/
 │   ├── app.py                           # FastAPI app factory & lifespan hook
 │   ├── config.py                        # Env configuration, clients, store wiring
@@ -150,6 +152,15 @@ Vox/
 - **Twilio Voice webhook:** `https://<PUBLIC_HOST>/voice`
 - **Twilio Call/SMS status callbacks:** set automatically to `/twilio/status` and `/sms-status`
 - **Operator Dashboard (read-only):** `http://localhost:8000/dashboard` (or `https://<PUBLIC_HOST>/dashboard`)
+
+### Running with Docker
+
+```powershell
+docker build -t vox .
+docker run --rm -p 8000:8000 --env-file .env vox
+```
+
+The `Dockerfile` copies `certs/` for Supabase TLS verification (`VOX_DB_SSL_ROOT_CERT=certs/prod-ca-2021.crt`). On Linux deployments, use forward slashes in `VOX_DB_SSL_ROOT_CERT` and prefer Supabase's IPv4 pooler URI if your host lacks IPv6 routing.
 
 ## Utilities & Tests
 
