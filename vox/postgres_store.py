@@ -105,6 +105,27 @@ class PostgresStore:
                     time.sleep(delay)
         # Do not crash startup; queries will reconnect and initialize schema lazily once DB is reachable.
 
+    def _resolve_ssl_root_cert(self) -> str | None:
+        if not self.ssl_root_cert:
+            return None
+        normalized = self.ssl_root_cert.strip().replace("\\", "/")
+        candidate = Path(normalized)
+        if candidate.is_file():
+            return candidate.as_posix()
+        repo_relative = Path(__file__).resolve().parent.parent / normalized
+        if repo_relative.is_file():
+            return repo_relative.as_posix()
+        _log.warning(
+            json.dumps(
+                {
+                    "ts": round(time.time(), 3),
+                    "event": "db_ssl_cert_missing",
+                    "configured_path": self.ssl_root_cert,
+                }
+            )
+        )
+        return None
+
     def _connect_kwargs(self) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "row_factory": dict_row,
@@ -113,8 +134,9 @@ class PostgresStore:
             "connect_timeout": 10,
         }
         lower = self.database_url.lower()
-        if self.ssl_root_cert:
-            kwargs["sslrootcert"] = self.ssl_root_cert
+        cert_path = self._resolve_ssl_root_cert()
+        if cert_path:
+            kwargs["sslrootcert"] = cert_path
             if "sslmode=" not in lower:
                 kwargs["sslmode"] = "verify-full"
         elif "sslmode=" not in lower and ("supabase.co" in lower or "supabase.com" in lower):
