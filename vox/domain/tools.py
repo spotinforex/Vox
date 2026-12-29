@@ -55,14 +55,18 @@ TOOLS = [
         "name": "create_listing",
         "description": (
             "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne. "
-            "If the seller quotes bags or kg, pass unit (e.g. bags_100kg, bags_50kg, kg, tonnes) so Vox converts it to tonnes."
+            "Pass the RAW quantity the caller stated in quantity_tonnes plus unit (tonnes, kg, bags_100kg, or bags_50kg). "
+            "Do NOT pre-convert bags or kg to tonnes yourself—Vox converts it."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "crop": {"type": "string"},
-                "quantity_tonnes": {"type": "number"},
-                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
+                "quantity_tonnes": {
+                    "type": "number",
+                    "description": "Raw quantity number the caller said (e.g. 5 for '5 bags', 2 for '2 tonnes'). Do not pre-convert.",
+                },
+                "unit": {"type": "string", "description": "Unit of the quantity: tonnes, kg, bags_100kg, or bags_50kg"},
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
                 "grade": {"type": "string", "description": "Optional quality/grade e.g. dry, wet, sorted"},
@@ -73,12 +77,16 @@ TOOLS = [
     },
     {
         "name": "update_listing",
-        "description": "Update price, quantity, grade, or delivery terms on an existing listing owned by the calling seller, ONLY after reading back and getting a clear yes.",
+        "description": (
+            "Update price, quantity, grade, or delivery terms on an existing listing owned by the calling seller, "
+            "ONLY after reading back and getting a clear yes. Pass unit if quantity is in bags or kg (do NOT pre-convert)."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "listing_id": {"type": "integer"},
                 "quantity_tonnes": {"type": "number"},
+                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
                 "grade": {"type": "string"},
@@ -98,12 +106,17 @@ TOOLS = [
     },
     {
         "name": "search_listings",
-        "description": "Find up to 3 cheapest active listings for a crop that meet the buyer's requested quantity. Never exposes min_price.",
+        "description": (
+            "Find up to 3 cheapest active listings for a crop that meet the buyer's requested quantity. "
+            "If the buyer quotes bags or kg, pass the RAW quantity in quantity_tonnes plus unit (do NOT pre-convert). "
+            "Never exposes min_price."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "crop": {"type": "string"},
                 "quantity_tonnes": {"type": "number"},
+                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
             },
             "required": ["crop"],
         },
@@ -113,6 +126,7 @@ TOOLS = [
         "description": (
             "Place a buyer's order and trigger an outbound call to the seller to negotiate. "
             "Call this ONLY after reading back listing, quantity, offer price, and max price and getting a clear yes. "
+            "If the buyer quotes bags or kg, pass the RAW quantity plus unit (do NOT pre-convert). "
             "offer_price and max_price may be LOWER than the listing's asking_price—do not reject low offers yourself; "
             "let this tool check whether a deal is possible."
         ),
@@ -301,6 +315,11 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
                 return {"ok": False, "reason": "quantity_tonnes must be a number"}
             if q_val < 0:
                 return {"ok": False, "reason": "quantity_tonnes cannot be negative"}
+            if q_val > 0 and a.get("unit"):
+                try:
+                    q_val, _ = to_tonnes(q_val, a.get("unit"))
+                except ValueError as err:
+                    return {"ok": False, "reason": str(err)}
             qty = q_val
         if a.get("asking_price") is not None:
             p_val = _pos_float(a["asking_price"])
@@ -351,7 +370,14 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         crop = str(a.get("crop", "")).strip()
         if not crop:
             return {"ok": False, "reason": "crop is required"}
-        req_qty = _pos_float(a.get("quantity_tonnes")) if a.get("quantity_tonnes") is not None else None
+        req_qty = None
+        if a.get("quantity_tonnes") is not None:
+            raw_req = _pos_float(a.get("quantity_tonnes"))
+            if raw_req is not None:
+                try:
+                    req_qty, _ = to_tonnes(raw_req, a.get("unit"))
+                except ValueError as err:
+                    return {"ok": False, "reason": str(err)}
         hits, total_crop_hits = config.store.search_listings(crop, req_qty, limit=3)
         resp: dict[str, Any] = {
             # Never expose min_price or farmer phone number to buyers.

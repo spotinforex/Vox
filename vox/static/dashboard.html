@@ -424,7 +424,13 @@
     const fmtQty = (v) => {
       if (v === null || v === undefined) return "—";
       const n = Number(v);
-      return Number.isInteger(n) ? `${n}t` : `${n.toFixed(1)}t`;
+      if (Number.isNaN(n)) return "—";
+      const t = Number.isInteger(n) ? `${n}t` : `${parseFloat(n.toFixed(3))}t`;
+      if (n > 0 && n < 1) {
+        const bags = Math.round(n * 10 * 10) / 10;
+        return `${t} (${bags}×100kg)`;
+      }
+      return t;
     };
 
     const fmtTime = (ts) => {

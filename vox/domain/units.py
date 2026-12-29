@@ -36,4 +36,7 @@ def to_tonnes(quantity: float, unit: str | None = None) -> tuple[float, str]:
         raise ValueError(
             f"Unsupported unit '{unit}'. Use tonnes, kg, bags_100kg, or bags_50kg."
         )
-    return round(qty * factor, 4), key
+    converted = round(qty * factor, 4)
+    if converted <= 0:
+        raise ValueError(f"Quantity {quantity} {unit} is too small (converted to 0 tonnes).")
+    return converted, key
