@@ -7,13 +7,47 @@ A voice-based agricultural marketplace for farmers and buyers in Nigeria without
 - **Caller recognition & instant welcome greeting** — Recognizes returning callers by phone number and greets them immediately (0 ms LLM wait) while pre-warming the Backboard thread in the background.
 - **Voice registration & listings** — Consent-based caller onboarding, seller listing creation, and updates (`update_listing`) with ownership validation.
 - **Privacy-safe buyer search** — Filters active listings by crop and requested quantity (top 3 cheapest) without exposing `min_price` or phone numbers.
-- **3-round back-and-forth negotiation in code** — Deterministic pricing rules (`vox/domain/haggle.py`) alternate between seller (`farmer_offer`) and buyer (`buyer_counter`) callbacks for up to 3 rounds, then confirm or escalate.
-- **Pickup & payment confirmation** — Confirmed orders capture pickup date, pickup location, and payment method (`cash_on_delivery`, `bank_transfer`, or `escrow`) via `set_order_logistics`.
+- **3-round price negotiation in code** — Deterministic pricing rules (`vox/domain/haggle.py`) alternate between seller (`farmer_offer`) and buyer (`buyer_counter`) callbacks for up to 3 rounds, then confirm or escalate.
+- **3-round delivery negotiation** — Once the price is confirmed, pickup date, pickup time, pickup location, and payment method (`cash_on_delivery`, `bank_transfer`, or `escrow`) are agreed through the same back-and-forth loop via `set_order_logistics`, escalating to a human operator if the buyer and seller still disagree after 3 rounds. See [Delivery & Payment Negotiation](#delivery--payment-negotiation).
 - **Resume missed negotiations** — Returning buyers or sellers with an active negotiation are greeted with a recap and asked whether to continue (`resume_negotiation`) or start something new.
 - **Retries & SMS fallback** — Outbound calls retry up to 3 times before sending a GSM-7 `NGN` SMS with delivery tracking (`POST /sms-status`) and operator alerting.
 - **Resilient startup & mid-call retries** — Exponential-backoff retries for Postgres/Supabase, Backboard assistant initialization, and transient mid-call LLM connection errors, plus a 2-second latency filler.
-- **Read-only operator dashboard** — Auto-refreshing single-screen view at `/dashboard` showing KPIs, Escalation Queue (including failed SMS), Orders with negotiation trails and pickup/payment details, and Listings.
+- **Read-only operator dashboard** — Auto-refreshing single-screen view at `/dashboard` showing KPIs, Escalation Queue (price and delivery escalations, including failed SMS), Orders with negotiation trails and pickup/payment details, and Listings.
 - **Latency logging** — Structured JSON-line events in `vox_events.jsonl` with a CLI summary script (`latency_report.py`).
+
+## Delivery & Payment Negotiation
+
+Delivery date, time, location, and payment method use the same 3-round back-and-forth loop as price haggling. If the buyer and seller still don't agree after 3 rounds, the order escalates to a human operator.
+
+|                     | Price                            | Delivery terms                                                        |
+| ------------------- | -------------------------------- | --------------------------------------------------------------------- |
+| What is negotiated  | Price per tonne                  | `pickup_date`, `pickup_time`, `pickup_location`, `payment_method`     |
+| Who calls whom      | `farmer_offer` / `buyer_counter` | `buyer_logistics` / `farmer_logistics`                                |
+| Maximum rounds      | 3                                | 3 (`logistics_rounds`)                                                |
+| If still unresolved | Escalate                         | `logistics_status = "escalated"` and an entry in the Escalation Queue |
+
+### How It Works
+
+1. After price is confirmed, either party proposes delivery terms via `set_order_logistics` (`pickup_date`, `pickup_time`, `pickup_location`, `payment_method`).
+2. Vox automatically calls the other party (`purpose=buyer_logistics` or `purpose=farmer_logistics`) with the exact proposed date, time, location, and payment method.
+3. The other party can:
+   - **Accept** (`accept=true`) → marks `logistics_status="confirmed"`, logs `logistics_confirmed`, and calls the proposer back with the confirmation.
+   - **Counter** (provide a new date, time, location, or payment method) → increments `logistics_rounds`, prevents duplicate calls in the same round (`waiting_for_buyer` / `waiting_for_farmer`), and calls the other party back.
+4. **Escalation after 3 rounds:** if terms are still countered once `logistics_rounds >= 3`, `logistics_status` becomes `"escalated"`, `escalation_reason` is recorded, the other party is notified, and the order surfaces in the operator dashboard's Escalation Queue.
+5. **SMS fallback:** if a buyer misses a `buyer_logistics` call 3 times, the fallback SMS shares the proposed date, time, payment method, and round number.
+
+```mermaid
+flowchart TD
+    A[Price confirmed] --> B[Either party proposes terms via set_order_logistics<br/>date, time, location, payment method]
+    B --> C[Vox calls the other party<br/>purpose buyer_logistics or farmer_logistics]
+    C --> D{Response}
+    D -- accept --> E[logistics_status confirmed<br/>logistics_confirmed logged<br/>proposer called back with confirmation]
+    D -- counter --> F[logistics_rounds increases by 1]
+    F --> G{3 rounds reached?}
+    G -- no --> H[Vox calls the other side with the counter-proposal]
+    H --> D
+    G -- yes --> I[logistics_status escalated<br/>escalation_reason recorded<br/>other party notified<br/>shown in Escalation Queue]
+```
 
 ## How Twilio Powers Vox
 
@@ -44,8 +78,8 @@ sequenceDiagram
         Twilio-->>User: Speaks reply
     end
 
-    Note over App,Twilio: Back-and-forth negotiation (up to 3 rounds)
-    App->>Twilio: calls.create (farmer_offer / buyer_counter / result)
+    Note over App,Twilio: Back-and-forth negotiation (up to 3 rounds each for price and delivery terms)
+    App->>Twilio: calls.create (farmer_offer / buyer_counter / buyer_logistics / farmer_logistics / results)
     Twilio->>App: POST /twilio/status (no-answer / busy / failed -> retry x2)
 
     Note over App,Twilio: SMS fallback after 3 missed buyer calls
@@ -55,9 +89,9 @@ sequenceDiagram
 
 - **Programmable Voice (`POST /voice`)** — Answers inbound calls and outbound callbacks, returning TwiML that hands the call off to ConversationRelay (optionally configured with an ElevenLabs voice via `Eleven_labs_voice_id`).
 - **ConversationRelay WebSocket (`/ws`)** — Handles real-time speech-to-text and text-to-speech over a single WebSocket, streams partial LLM replies token by token for low latency, and forwards `interrupt` events so callers can barge in naturally.
-- **Outbound Callbacks (`twilio.calls.create`)** — Drives the 3-round ping-pong negotiation loop across four call purposes: `farmer_offer`, `buyer_counter`, `buyer_result`, and `farmer_result`.
+- **Outbound Callbacks (`twilio.calls.create`)** — Drives the 3-round ping-pong negotiation loops. Price negotiation uses `farmer_offer`, `buyer_counter`, `buyer_result`, and `farmer_result`; delivery terms add `buyer_logistics` and `farmer_logistics`.
 - **Call Status Tracking (`POST /twilio/status`)** — Watches for `no-answer`, `busy`, `failed`, or `canceled` to trigger up to 2 automatic retries, escalate unreachable sellers, or fall back to SMS for buyers.
-- **SMS Fallback & Delivery Reports (`POST /sms-status`)** — Sends concise GSM-7 `NGN` updates after 3 missed buyer calls (from `VOX_SMS_FROM` or `TWILIO_NUMBER`). Twilio posts real carrier outcomes (`delivered`, `undelivered`, `failed`) and `ErrorCode` values back to `/sms-status`; failed deliveries log `operator_alert` and surface in the dashboard Escalation Queue.
+- **SMS Fallback & Delivery Reports (`POST /sms-status`)** — Sends concise GSM-7 `NGN` updates after 3 missed buyer calls (from `VOX_SMS_FROM` or `TWILIO_NUMBER`), including missed `buyer_logistics` calls, where the message carries the proposed date, time, payment method, and round number. Twilio posts real carrier outcomes (`delivered`, `undelivered`, `failed`) and `ErrorCode` values back to `/sms-status`; failed deliveries log `operator_alert` and surface in the dashboard Escalation Queue.
 
 ## Project Structure
 

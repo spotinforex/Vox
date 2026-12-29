@@ -70,8 +70,12 @@ class Store:
                     buyer_notify_status TEXT NOT NULL DEFAULT 'none',
                     buyer_sms_body TEXT,
                     pickup_date TEXT,
+                    pickup_time TEXT,
                     pickup_location TEXT,
                     payment_method TEXT,
+                    logistics_status TEXT NOT NULL DEFAULT 'none',
+                    logistics_rounds INTEGER NOT NULL DEFAULT 0,
+                    logistics_history_json TEXT NOT NULL DEFAULT '[]',
                     t_created_mono REAL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -81,9 +85,18 @@ class Store:
             )
             # Safe additive migration for existing SQLite databases
             existing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(orders)").fetchall()}
-            for col in ("pickup_date", "pickup_location", "payment_method"):
+            migrations = {
+                "pickup_date": "TEXT",
+                "pickup_time": "TEXT",
+                "pickup_location": "TEXT",
+                "payment_method": "TEXT",
+                "logistics_status": "TEXT NOT NULL DEFAULT 'none'",
+                "logistics_rounds": "INTEGER NOT NULL DEFAULT 0",
+                "logistics_history_json": "TEXT NOT NULL DEFAULT '[]'",
+            }
+            for col, ddl in migrations.items():
                 if col not in existing_cols:
-                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {col} TEXT")
+                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -242,6 +255,10 @@ class Store:
             d["history"] = json.loads(d.pop("history_json", "[]") or "[]")
         except json.JSONDecodeError:
             d["history"] = []
+        try:
+            d["logistics_history"] = json.loads(d.pop("logistics_history_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            d["logistics_history"] = []
         d["farmer_answered"] = bool(d.get("farmer_answered"))
         d["buyer_answered"] = bool(d.get("buyer_answered"))
         return d
@@ -306,8 +323,12 @@ class Store:
         "buyer_notify_status",
         "buyer_sms_body",
         "pickup_date",
+        "pickup_time",
         "pickup_location",
         "payment_method",
+        "logistics_status",
+        "logistics_rounds",
+        "logistics_history",
         "t_created_mono",
     }
 
@@ -318,6 +339,8 @@ class Store:
                 raise ValueError(f"Invalid order field: {k}")
             if k == "history":
                 updates["history_json"] = json.dumps(v)
+            elif k == "logistics_history":
+                updates["logistics_history_json"] = json.dumps(v)
             elif k in ("farmer_answered", "buyer_answered"):
                 updates[k] = 1 if v else 0
             else:

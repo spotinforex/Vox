@@ -36,8 +36,12 @@ _ORDER_COLUMNS = {
     "buyer_notify_status",
     "buyer_sms_body",
     "pickup_date",
+    "pickup_time",
     "pickup_location",
     "payment_method",
+    "logistics_status",
+    "logistics_rounds",
+    "logistics_history",
     "t_created_mono",
 }
 
@@ -383,6 +387,16 @@ class PostgresStore:
             d["history"] = raw_hist
         else:
             d["history"] = []
+        raw_log_hist = d.pop("logistics_history_json", [])
+        if isinstance(raw_log_hist, str):
+            try:
+                d["logistics_history"] = json.loads(raw_log_hist or "[]")
+            except json.JSONDecodeError:
+                d["logistics_history"] = []
+        elif isinstance(raw_log_hist, list):
+            d["logistics_history"] = raw_log_hist
+        else:
+            d["logistics_history"] = []
         d["farmer_answered"] = bool(d.get("farmer_answered"))
         d["buyer_answered"] = bool(d.get("buyer_answered"))
         return d
@@ -439,6 +453,8 @@ class PostgresStore:
                 raise ValueError(f"Invalid order field: {k}")
             if k == "history":
                 updates["history_json"] = Jsonb(v)
+            elif k == "logistics_history":
+                updates["logistics_history_json"] = Jsonb(v)
             elif k in ("farmer_answered", "buyer_answered"):
                 updates[k] = bool(v)
             else:

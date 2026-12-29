@@ -252,20 +252,103 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         acc = await run_tool(b_in, "buyer_reply", {"accept": True})
         self.assertEqual(acc["action"], "accept")
 
-        # Pickup & payment confirmation (stranger blocked)
+        # Pickup & payment confirmation (stranger blocked; triggers back-and-forth callback)
         self.assertFalse((await run_tool(stranger, "set_order_logistics", {"order_id": oid, "pickup_date": "Fri"}))["ok"])
         lg = await run_tool(
             b_in,
             "set_order_logistics",
-            {"order_id": oid, "pickup_date": "Friday morning", "pickup_location": "Kaduna Market", "payment_method": "bank transfer"},
+            {
+                "order_id": oid,
+                "pickup_date": "Friday morning",
+                "pickup_time": "10am",
+                "pickup_location": "Kaduna Market",
+                "payment_method": "bank transfer",
+            },
         )
+        await asyncio.sleep(0.05)
         self.assertTrue(lg["ok"])
+        self.assertEqual(lg["action"], "call_farmer")
         self.assertEqual(lg["payment_method"], "bank_transfer")
+        self.assertIn("purpose=farmer_logistics", self.calls[-1]["url"])
+
+        # Farmer accepts proposed delivery/payment terms -> confirmed
+        fl_acc = await run_tool(s_in, "set_order_logistics", {"order_id": oid, "accept": True})
+        await asyncio.sleep(0.05)
+        self.assertEqual(fl_acc["action"], "confirmed")
+        self.assertIn("purpose=buyer_logistics", self.calls[-1]["url"])
+
         dash = self.client.get("/api/dashboard").json()
         order_row = next(o for o in dash["orders"] if o["id"] == oid)
         self.assertEqual(order_row["pickup_date"], "Friday morning")
+        self.assertEqual(order_row["pickup_time"], "10am")
         self.assertEqual(order_row["pickup_location"], "Kaduna Market")
         self.assertEqual(order_row["payment_method"], "bank_transfer")
+        self.assertEqual(order_row["logistics_status"], "confirmed")
+
+    async def test_delivery_logistics_three_round_escalation(self):
+        seller, buyer, lid = await self._seed_market()
+        oid = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 450000, "max_price": 450000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+        f_sess = {"phone": seller["phone"], "order_id": oid, "purpose": "farmer_offer"}
+        b_sess = {"phone": buyer["phone"], "order_id": oid, "purpose": "buyer_logistics"}
+        self.assertEqual((await run_tool(f_sess, "farmer_price", {"price": 450000}))["action"], "accept")
+        await asyncio.sleep(0.05)
+
+        # Round 1: Farmer proposes -> calls buyer_logistics
+        l1 = await run_tool(
+            f_sess,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Friday", "pickup_time": "10am", "pickup_location": "Kaduna", "payment_method": "bank_transfer"},
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(l1["action"], "call_buyer")
+        self.assertEqual(l1["round"], 1)
+        self.assertIn("purpose=buyer_logistics", self.calls[-1]["url"])
+        self.assertIn("Friday 10am", build_greeting(b_sess))
+
+        # Duplicate guard while awaiting buyer
+        n_calls = len(self.calls)
+        dup = await run_tool(f_sess, "set_order_logistics", {"order_id": oid, "pickup_time": "11am"})
+        self.assertEqual(dup["action"], "waiting_for_buyer")
+        self.assertEqual(len(self.calls), n_calls)
+
+        # Round 2: Buyer counters -> calls farmer_logistics
+        l2 = await run_tool(
+            b_sess,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Saturday", "pickup_time": "2pm", "payment_method": "cash on delivery"},
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(l2["action"], "call_farmer")
+        self.assertEqual(l2["round"], 2)
+        self.assertIn("purpose=farmer_logistics", self.calls[-1]["url"])
+
+        # Round 3: Farmer counters -> calls buyer_logistics
+        l3 = await run_tool(
+            f_sess,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Sunday", "pickup_time": "9am", "payment_method": "bank_transfer"},
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(l3["action"], "call_buyer")
+        self.assertEqual(l3["round"], 3)
+        self.assertIn("purpose=buyer_logistics", self.calls[-1]["url"])
+
+        # Buyer still does not accept after 3 rounds -> escalate & notify farmer
+        l4 = await run_tool(
+            b_sess,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "Monday", "pickup_time": "11am"},
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(l4["action"], "escalate")
+        self.assertIn("purpose=farmer_logistics", self.calls[-1]["url"])
+        dash = self.client.get("/api/dashboard").json()
+        self.assertTrue(any(o["id"] == oid and o["logistics_status"] == "escalated" for o in dash["escalations"]))
 
     async def test_duplicate_tool_replay_regression(self):
         async def echoed_run_ended():

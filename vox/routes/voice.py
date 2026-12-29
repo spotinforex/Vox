@@ -69,7 +69,7 @@ async def twilio_status(
     if not order:
         return {"ok": False, "reason": "order not found"}
 
-    if purpose in ("buyer_result", "buyer_counter"):
+    if purpose in ("buyer_result", "buyer_counter", "buyer_logistics"):
         if call_sid and order.get("buyer_call_sid") and call_sid != order["buyer_call_sid"]:
             return {"ok": True, "ignored": "stale call_sid"}
         config.store.update_order(order_id, buyer_last_status=call_status)
