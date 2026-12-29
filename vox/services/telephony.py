@@ -157,6 +157,48 @@ async def send_farmer_sms(order_id: int, purpose: str = "farmer_offer") -> bool:
     return True
 
 
+def build_receipt_sms(order: dict) -> str:
+    price = order["final_price"] if order.get("final_price") is not None else order["offer"]
+    when = " ".join(p for p in (order.get("pickup_date") or "TBD", order.get("pickup_time") or "") if p).strip()
+    loc = order.get("pickup_location") or "agreed location"
+    pay = (order.get("payment_method") or "TBD").replace("_", " ")
+    return (
+        f"Vox Receipt #{order['id']}: {order['quantity_tonnes']:g}t {order['crop']} "
+        f"at NGN {round(price):,}/t. Pickup: {when}, {loc}. Pay: {pay}."
+    )
+
+
+async def send_deal_receipt_sms(order_id: int) -> None:
+    """Send a concise confirmation receipt SMS to both buyer and seller once price & delivery are agreed."""
+    order = config.store.get_order(order_id)
+    if not order:
+        return
+    body = build_receipt_sms(order)
+    sender = getattr(config, "SMS_FROM", None) or config.TWILIO_NUMBER
+    for recipient, phone in (("buyer", order.get("buyer_phone")), ("farmer", order.get("farmer_phone"))):
+        if not phone:
+            continue
+        t0 = time.perf_counter()
+        try:
+            msg = await asyncio.to_thread(
+                config.twilio.messages.create,
+                to=phone,
+                from_=sender,
+                body=body,
+                status_callback=build_url("/sms-status", order_id=order_id, recipient=recipient),
+            )
+            ev(
+                "receipt_sms_sent",
+                order_id=order_id,
+                recipient=recipient,
+                ms=ms(t0),
+                message_sid=getattr(msg, "sid", None),
+                to=mask(phone),
+            )
+        except Exception as e:
+            ev("receipt_sms_error", order_id=order_id, recipient=recipient, ms=ms(t0), error=repr(e)[:200], to=mask(phone))
+
+
 def escalate_farmer_unreachable(order_id: int, reason: str) -> None:
     order = config.store.get_order(order_id)
     if not order or order["status"] in ("confirmed", "escalated", "callback_failed"):

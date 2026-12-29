@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS users (
     phone TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     location TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('seller', 'buyer')),
+    role TEXT NOT NULL CHECK (role IN ('seller', 'buyer', 'both')),
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
 );
@@ -17,12 +17,24 @@ CREATE TABLE IF NOT EXISTS listings (
     crop TEXT NOT NULL,
     location TEXT NOT NULL,
     quantity_tonnes DOUBLE PRECISION NOT NULL CHECK (quantity_tonnes >= 0),
+    reserved_tonnes DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (reserved_tonnes >= 0),
     asking_price DOUBLE PRECISION NOT NULL CHECK (asking_price > 0),
     min_price DOUBLE PRECISION NOT NULL CHECK (min_price > 0),
-    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'sold_out')),
+    grade TEXT,
+    delivery_terms TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'sold_out', 'cancelled')),
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
 );
+
+-- Safe additive migrations for existing listing/user deployments
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS reserved_tonnes DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS grade TEXT;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS delivery_terms TEXT;
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('seller', 'buyer', 'both'));
+ALTER TABLE listings DROP CONSTRAINT IF EXISTS listings_status_check;
+ALTER TABLE listings ADD CONSTRAINT listings_status_check CHECK (status IN ('active', 'sold_out', 'cancelled'));
 
 CREATE INDEX IF NOT EXISTS idx_listings_phone ON listings (phone);
 CREATE INDEX IF NOT EXISTS idx_listings_active_price ON listings (status, asking_price);

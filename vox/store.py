@@ -27,7 +27,7 @@ class Store:
                     phone TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     location TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK(role IN ('seller', 'buyer')),
+                    role TEXT NOT NULL CHECK(role IN ('seller', 'buyer', 'both')),
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -38,8 +38,11 @@ class Store:
                     crop TEXT NOT NULL,
                     location TEXT NOT NULL,
                     quantity_tonnes REAL NOT NULL,
+                    reserved_tonnes REAL NOT NULL DEFAULT 0,
                     asking_price REAL NOT NULL,
                     min_price REAL NOT NULL,
+                    grade TEXT,
+                    delivery_terms TEXT,
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -97,6 +100,14 @@ class Store:
             for col, ddl in migrations.items():
                 if col not in existing_cols:
                     self._conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
+            listing_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(listings)").fetchall()}
+            for col, ddl in {
+                "reserved_tonnes": "REAL NOT NULL DEFAULT 0",
+                "grade": "TEXT",
+                "delivery_terms": "TEXT",
+            }.items():
+                if col not in listing_cols:
+                    self._conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -139,6 +150,9 @@ class Store:
         quantity_tonnes: float,
         asking_price: float,
         min_price: float,
+        *,
+        grade: str | None = None,
+        delivery_terms: str | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         status = "active" if quantity_tonnes > 0 else "sold_out"
@@ -146,10 +160,22 @@ class Store:
             cur = self._conn.execute(
                 """
                 INSERT INTO listings
-                    (phone, crop, location, quantity_tonnes, asking_price, min_price, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (phone, crop, location, quantity_tonnes, reserved_tonnes, asking_price, min_price, grade, delivery_terms, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (phone, crop.strip(), location.strip(), quantity_tonnes, asking_price, min_price, status, now, now),
+                (
+                    phone,
+                    crop.strip(),
+                    location.strip(),
+                    quantity_tonnes,
+                    asking_price,
+                    min_price,
+                    grade.strip() if grade else None,
+                    delivery_terms.strip() if delivery_terms else None,
+                    status,
+                    now,
+                    now,
+                ),
             )
             lid = int(cur.lastrowid)
         return self.get_listing(lid)  # type: ignore[return-value]
@@ -172,18 +198,26 @@ class Store:
         listing_id: int,
         *,
         quantity_tonnes: float | None = None,
+        reserved_tonnes: float | None = None,
         asking_price: float | None = None,
         min_price: float | None = None,
+        grade: str | None = None,
+        delivery_terms: str | None = None,
         status: str | None = None,
     ) -> dict[str, Any] | None:
         current = self.get_listing(listing_id)
         if not current:
             return None
         new_qty = current["quantity_tonnes"] if quantity_tonnes is None else quantity_tonnes
+        new_res = current.get("reserved_tonnes", 0.0) if reserved_tonnes is None else max(0.0, reserved_tonnes)
         new_ask = current["asking_price"] if asking_price is None else asking_price
         new_min = current["min_price"] if min_price is None else min_price
+        new_grade = current.get("grade") if grade is None else grade
+        new_dt = current.get("delivery_terms") if delivery_terms is None else delivery_terms
         if status is None:
-            new_status = "sold_out" if new_qty <= 0 else "active"
+            new_status = "sold_out" if new_qty <= 0 else current.get("status", "active")
+            if new_status == "sold_out" and new_qty > 0:
+                new_status = "active"
         else:
             new_status = status
         now = time.time()
@@ -191,12 +225,41 @@ class Store:
             self._conn.execute(
                 """
                 UPDATE listings
-                SET quantity_tonnes = ?, asking_price = ?, min_price = ?, status = ?, updated_at = ?
+                SET quantity_tonnes = ?, reserved_tonnes = ?, asking_price = ?, min_price = ?,
+                    grade = ?, delivery_terms = ?, status = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_qty, new_ask, new_min, new_status, now, listing_id),
+                (new_qty, new_res, new_ask, new_min, new_grade, new_dt, new_status, now, listing_id),
             )
         return self.get_listing(listing_id)
+
+    def reserve_listing_qty(self, listing_id: int, qty: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE listings SET reserved_tonnes = COALESCE(reserved_tonnes, 0) + ?, updated_at = ? WHERE id = ?",
+                (qty, time.time(), listing_id),
+            )
+
+    def release_listing_qty(self, listing_id: int, qty: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE listings SET reserved_tonnes = MAX(0, COALESCE(reserved_tonnes, 0) - ?), updated_at = ? WHERE id = ?",
+                (qty, time.time(), listing_id),
+            )
+
+    def consume_listing_qty(self, listing_id: int, qty: float) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE listings
+                SET quantity_tonnes = MAX(0, quantity_tonnes - ?),
+                    reserved_tonnes = MAX(0, COALESCE(reserved_tonnes, 0) - ?),
+                    status = CASE WHEN MAX(0, quantity_tonnes - ?) <= 0 THEN 'sold_out' ELSE status END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (qty, qty, qty, time.time(), listing_id),
+            )
 
     def get_listings_by_phone(self, phone: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -222,14 +285,20 @@ class Store:
                 SELECT l.*, u.name AS farmer_name
                 FROM listings l
                 LEFT JOIN users u ON u.phone = l.phone
-                WHERE l.status = 'active' AND l.quantity_tonnes > 0 AND LOWER(l.crop) LIKE ?
+                WHERE l.status = 'active'
+                  AND (l.quantity_tonnes - COALESCE(l.reserved_tonnes, 0)) > 0
+                  AND LOWER(l.crop) LIKE ?
                 ORDER BY l.asking_price ASC, l.id ASC
                 """,
                 (needle,),
             ).fetchall()
         all_crop_hits = [dict(r) for r in rows]
         if quantity_tonnes is not None and quantity_tonnes > 0:
-            enough = [r for r in all_crop_hits if r["quantity_tonnes"] >= quantity_tonnes]
+            enough = [
+                r
+                for r in all_crop_hits
+                if (float(r["quantity_tonnes"]) - float(r.get("reserved_tonnes") or 0)) >= quantity_tonnes
+            ]
             return enough[:limit], len(all_crop_hits)
         return all_crop_hits[:limit], len(all_crop_hits)
 
@@ -374,6 +443,33 @@ class Store:
                 (buyer_phone, limit),
             ).fetchall()
             return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
+
+    def list_orders_for_phone(self, phone: str, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT o.*,
+                       l.crop, l.location AS listing_location, l.phone AS farmer_phone,
+                       l.asking_price, l.min_price,
+                       fu.name AS farmer_name,
+                       bu.name AS buyer_name, bu.location AS buyer_location
+                FROM orders o
+                JOIN listings l ON l.id = o.listing_id
+                LEFT JOIN users fu ON fu.phone = l.phone
+                LEFT JOIN users bu ON bu.phone = o.buyer_phone
+                WHERE o.buyer_phone = ? OR l.phone = ?
+                ORDER BY o.updated_at DESC, o.id DESC
+                LIMIT ?
+                """,
+                (phone, phone, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = self._decode_order(r)
+                if d:
+                    d["my_role"] = "seller" if d.get("farmer_phone") == phone else "buyer"
+                    out.append(d)
+            return out
 
     def get_active_orders_for_phone(self, phone: str, limit: int = 5) -> list[dict[str, Any]]:
         with self._lock:
