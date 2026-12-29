@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -395,3 +396,51 @@ def trigger_buyer_notification(order_id: int, purpose: str = "buyer_result") -> 
         buyer_notify_status="queued",
     )
     spawn_bg(call_buyer(order_id, attempt=1, purpose=purpose))
+
+
+_drop_callback_last: dict[tuple[str, int | None], float] = {}
+DROP_CALLBACK_COOLDOWN_S = 120.0
+DROP_CALLBACK_DELAY_S = float(os.getenv("VOX_DROP_CALLBACK_DELAY_S", "3.0"))
+
+
+async def call_back_dropped(
+    phone: str,
+    *,
+    order_id: int | None = None,
+    purpose: str = "inbound",
+    delay_s: float | None = None,
+) -> bool:
+    """Call a user back once after an abrupt mid-conversation drop during serious order/negotiation talk."""
+    key = (phone, order_id)
+    now = time.time()
+    last = _drop_callback_last.get(key, 0.0)
+    if now - last < DROP_CALLBACK_COOLDOWN_S:
+        ev("drop_callback_skipped", caller=mask(phone), order_id=order_id, purpose=purpose, reason="cooldown")
+        return False
+    _drop_callback_last[key] = now
+
+    wait = DROP_CALLBACK_DELAY_S if delay_s is None else delay_s
+    if wait > 0:
+        await asyncio.sleep(wait)
+
+    voice_url = build_url("/voice", order_id=order_id, purpose=purpose, dropped_retry="1")
+    t0 = time.perf_counter()
+    try:
+        call = await asyncio.to_thread(
+            config.twilio.calls.create,
+            to=phone,
+            from_=config.TWILIO_NUMBER,
+            url=voice_url,
+        )
+        ev(
+            "drop_callback_create",
+            caller=mask(phone),
+            order_id=order_id,
+            purpose=purpose,
+            ms=ms(t0),
+            call_sid=getattr(call, "sid", None),
+        )
+        return True
+    except Exception as e:
+        ev("drop_callback_error", caller=mask(phone), order_id=order_id, purpose=purpose, ms=ms(t0), error=repr(e)[:300])
+        return False

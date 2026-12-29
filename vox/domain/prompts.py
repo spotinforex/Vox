@@ -73,6 +73,15 @@ def build_greeting(s: dict) -> str:
     """Instant, zero-LLM spoken greeting sent immediately when the WebSocket connects."""
     oid = s.get("order_id")
     purpose = s.get("purpose")
+    dropped = bool(s.get("dropped_retry"))
+
+    if dropped and not oid:
+        user = config.store.get_user(s["phone"]) if s.get("phone") else None
+        name = user["name"] if user else "there"
+        return (
+            f"Hi {name}, it's Chika from Vox. It looks like our call got cut off. "
+            "I'm calling you right back so we can finish what you were working on."
+        )
 
     if oid and purpose in ("buyer_logistics", "farmer_logistics"):
         o = config.store.get_order(oid)
