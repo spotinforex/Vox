@@ -298,11 +298,18 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await run_tool(f_sess, "farmer_price", {"price": 450000}))["action"], "accept")
         await asyncio.sleep(0.05)
 
-        # Round 1: Farmer proposes -> calls buyer_logistics
+        # Round 1: Farmer proposes (even if LLM mistakenly passes accept=True on initial proposal, must call buyer!)
         l1 = await run_tool(
             f_sess,
             "set_order_logistics",
-            {"order_id": oid, "pickup_date": "Friday", "pickup_time": "10am", "pickup_location": "Kaduna", "payment_method": "bank_transfer"},
+            {
+                "order_id": oid,
+                "accept": True,
+                "pickup_date": "Friday",
+                "pickup_time": "10am",
+                "pickup_location": "Kaduna",
+                "payment_method": "bank_transfer",
+            },
         )
         await asyncio.sleep(0.05)
         self.assertEqual(l1["action"], "call_buyer")
@@ -316,11 +323,11 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dup["action"], "waiting_for_buyer")
         self.assertEqual(len(self.calls), n_calls)
 
-        # Round 2: Buyer counters -> calls farmer_logistics
+        # Round 2: Buyer counters (even if LLM passes accept=True alongside changed terms, must call farmer_logistics!)
         l2 = await run_tool(
             b_sess,
             "set_order_logistics",
-            {"order_id": oid, "pickup_date": "Saturday", "pickup_time": "2pm", "payment_method": "cash on delivery"},
+            {"order_id": oid, "accept": True, "pickup_date": "Saturday", "pickup_time": "2pm", "payment_method": "cash on delivery"},
         )
         await asyncio.sleep(0.05)
         self.assertEqual(l2["action"], "call_farmer")

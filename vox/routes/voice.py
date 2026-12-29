@@ -91,16 +91,16 @@ async def twilio_status(
             config.store.update_order(order_id, buyer_notify_status="delivered")
         return {"ok": True}
 
-    # farmer_offer / farmer_result callback status
+    # farmer_offer / farmer_result / farmer_logistics callback status
     if call_sid and order.get("farmer_call_sid") and call_sid != order["farmer_call_sid"]:
         return {"ok": True, "ignored": "stale call_sid"}
     config.store.update_order(order_id, farmer_last_status=call_status)
-    if (
-        purpose == "farmer_offer"
-        and call_status in config.NO_ANSWER_STATUSES
-        and order["status"] in ("pending", "calling", "calling_farmer")
-        and not order["farmer_answered"]
-    ):
+    should_retry_farmer = (
+        purpose == "farmer_offer" and order["status"] in ("pending", "calling", "calling_farmer")
+    ) or (
+        purpose == "farmer_logistics" and order.get("logistics_status") in ("awaiting_farmer", "confirmed", "escalated")
+    )
+    if should_retry_farmer and call_status in config.NO_ANSWER_STATUSES and not order["farmer_answered"]:
         if attempt < config.MAX_CALL_ATTEMPTS:
             spawn_bg(
                 call_farmer(
@@ -110,7 +110,7 @@ async def twilio_status(
                     purpose=purpose,
                 )
             )
-        else:
+        elif purpose == "farmer_offer":
             escalate_farmer_unreachable(
                 order_id,
                 f"Farmer did not answer after {config.MAX_CALL_ATTEMPTS} attempts ({call_status}).",

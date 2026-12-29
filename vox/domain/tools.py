@@ -124,7 +124,8 @@ TOOLS = [
         "name": "set_order_logistics",
         "description": (
             "Propose, counter, or confirm delivery date, time, location, and payment method on a confirmed order. "
-            "Set accept=true if the caller agrees to the latest proposal; otherwise provide the new/countered terms. "
+            "On the initial proposal (right after price is agreed), ALWAYS pass accept=false so Vox calls the other party to confirm. "
+            "Only pass accept=true on a buyer_logistics or farmer_logistics callback when the caller agrees to ALL proposed terms without changes. "
             "Vox automatically calls the other party back to confirm or haggle (up to 3 rounds, then escalates)."
         ),
         "input_schema": {
@@ -400,7 +401,13 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not (is_seller or is_buyer):
             return {"ok": False, "reason": "you are not part of this order"}
 
-        actor = "farmer" if is_seller else "buyer"
+        purpose = s.get("purpose") or ""
+        if purpose.startswith("buyer_"):
+            actor = "buyer"
+        elif purpose.startswith("farmer_"):
+            actor = "farmer"
+        else:
+            actor = "farmer" if is_seller else "buyer"
         result = propose_logistics(
             order,
             actor,
