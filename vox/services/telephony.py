@@ -30,6 +30,18 @@ def _last_farmer_price(order: dict) -> float | None:
 def build_buyer_sms(order: dict, purpose: str = "buyer_result") -> str:
     crop = order["crop"]
     qty = order["quantity_tonnes"]
+    if purpose == "buyer_logistics":
+        parts = [
+            f"{order.get('pickup_date') or 'TBD'}",
+            f"{order.get('pickup_time') or ''}".strip(),
+        ]
+        when = " ".join(p for p in parts if p)
+        pay = (order.get("payment_method") or "TBD").replace("_", " ")
+        return (
+            f"Vox: Delivery proposal for order #{order['id']} ({qty:g}t {crop}): "
+            f"{when}, pay {pay} (round {order.get('logistics_rounds') or 1}/3). "
+            "Call Vox to accept or counter."
+        )
     if purpose == "buyer_counter" and order["status"] == "awaiting_buyer":
         farmer_p = _last_farmer_price(order)
         price_txt = f"NGN {round(farmer_p):,}/t" if farmer_p is not None else "a counter price"
@@ -117,6 +129,8 @@ async def call_farmer(
         return
     if purpose == "farmer_result" and order["status"] not in ("confirmed", "escalated", "callback_failed"):
         return
+    if purpose == "farmer_logistics" and order.get("logistics_status") not in ("awaiting_farmer", "confirmed", "escalated"):
+        return
     phone = order["farmer_phone"]
     voice_url = build_url("/voice", order_id=order_id, purpose=purpose)
     status_url = build_url("/twilio/status", order_id=order_id, purpose=purpose, attempt=attempt)
@@ -186,6 +200,8 @@ async def call_buyer(
     if purpose == "buyer_result" and order["buyer_notify_status"] in ("delivered", "sms_sent"):
         return
     if purpose == "buyer_counter" and order["status"] != "awaiting_buyer":
+        return
+    if purpose == "buyer_logistics" and order.get("logistics_status") not in ("awaiting_buyer", "confirmed", "escalated"):
         return
     phone = order["buyer_phone"]
     voice_url = build_url("/voice", order_id=order_id, purpose=purpose)
@@ -258,7 +274,7 @@ def trigger_farmer_callback(order_id: int, purpose: str = "farmer_offer") -> Non
 
 
 def trigger_buyer_notification(order_id: int, purpose: str = "buyer_result") -> None:
-    """Dial the buyer for a counter-offer round or final order result (resets state for new rounds)."""
+    """Dial the buyer for a counter-offer, delivery logistics round, or final order result."""
     order = config.store.get_order(order_id)
     if not order:
         return

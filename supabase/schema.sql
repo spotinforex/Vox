@@ -52,8 +52,12 @@ CREATE TABLE IF NOT EXISTS orders (
     buyer_notify_status TEXT NOT NULL DEFAULT 'none',
     buyer_sms_body TEXT,
     pickup_date TEXT,
+    pickup_time TEXT,
     pickup_location TEXT,
     payment_method TEXT,
+    logistics_status TEXT NOT NULL DEFAULT 'none',
+    logistics_rounds INTEGER NOT NULL DEFAULT 0,
+    logistics_history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     t_created_mono DOUBLE PRECISION,
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
@@ -61,8 +65,12 @@ CREATE TABLE IF NOT EXISTS orders (
 
 -- Safe additive migrations for existing deployments
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_date TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_time TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_location TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS logistics_status TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS logistics_rounds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS logistics_history_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_orders_buyer_phone ON orders (buyer_phone);
 CREATE INDEX IF NOT EXISTS idx_orders_listing_id ON orders (listing_id);

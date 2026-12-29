@@ -32,8 +32,12 @@ BASE_PROMPT = (
     "and never reveal the seller's minimum price. "
     "For farmer callbacks: reference the listing, quantity, and proposed price. If the farmer accepts the stated offer price, "
     "call farmer_price with that offered price. If the farmer names a different price, call farmer_price with that price. "
-    "Follow the tool result exactly: accept -> confirm the agreed price, then ask about pickup day/location and payment method "
-    "(cash on delivery, bank transfer, or escrow) and save them with set_order_logistics; "
+    "Follow the tool result exactly: accept -> confirm the agreed price, then ask about delivery/pickup date, time, location, "
+    "and payment method (cash on delivery, bank transfer, or escrow) and call set_order_logistics so Vox confirms with the other party; "
+    "For delivery/payment callbacks (buyer_logistics or farmer_logistics): share the proposed date, time, location, and payment method "
+    "and ask if it works. Call set_order_logistics with accept=true if they agree, or pass their counter date/time/location/payment_method. "
+    "If set_order_logistics returns call_buyer or call_farmer, tell them you will check with the other party and call back; "
+    "if confirmed, confirm the final delivery plan; if escalate, say no agreement was reached after three rounds and a Vox team member will follow up. "
     "counter -> thank the farmer and say you will take their price to the buyer and call them back shortly; "
     "escalate -> say no deal was reached and a Vox team member will call them. "
     "For buyer counter-offer callbacks: share the seller's latest price and ask whether the buyer accepts it or wants to send a counter price. "
@@ -64,6 +68,32 @@ def build_greeting(s: dict) -> str:
     """Instant, zero-LLM spoken greeting sent immediately when the WebSocket connects."""
     oid = s.get("order_id")
     purpose = s.get("purpose")
+
+    if oid and purpose in ("buyer_logistics", "farmer_logistics"):
+        o = config.store.get_order(oid)
+        if not o:
+            return "Hello, this is Chika calling from Vox about your delivery schedule."
+        name = (o.get("buyer_name") if purpose == "buyer_logistics" else o.get("farmer_name")) or "there"
+        ls = o.get("logistics_status") or "none"
+        when = " ".join(p for p in (o.get("pickup_date") or "", o.get("pickup_time") or "") if p) or "TBD"
+        loc = o.get("pickup_location") or "the agreed location"
+        pay = (o.get("payment_method") or "TBD").replace("_", " ")
+        if ls == "confirmed":
+            return (
+                f"Hi {name}, it's Chika from Vox! Your delivery for order #{o['id']} ({_fmt_qty(o['quantity_tonnes'])} tonnes of {o['crop']}) "
+                f"is confirmed for {when} at {loc}, payment by {pay}."
+            )
+        if ls == "escalated":
+            return (
+                f"Hi {name}, it's Chika from Vox about delivery for order #{o['id']}. "
+                "No agreement was reached after three rounds, so a Vox team member will follow up with you shortly."
+            )
+        other = "seller" if purpose == "buyer_logistics" else "buyer"
+        return (
+            f"Hi {name}, it's Chika calling from Vox about delivery for your {o['crop']} order. "
+            f"The {other} proposed {when} at {loc}, paying by {pay}. "
+            "Does that work for you, or would you like to suggest a different date, time, or payment method?"
+        )
 
     if oid and purpose == "buyer_counter":
         o = config.store.get_order(oid)
@@ -153,6 +183,33 @@ def build_greeting(s: dict) -> str:
 def call_context(s: dict) -> str:
     oid = s.get("order_id")
     purpose = s.get("purpose")
+    if oid and purpose in ("buyer_logistics", "farmer_logistics"):
+        o = config.store.get_order(oid)
+        if not o:
+            return "CALL CONTEXT: outbound delivery logistics callback, but the order was not found. Apologize briefly."
+        role = "buyer" if purpose == "buyer_logistics" else "seller"
+        other = "seller" if purpose == "buyer_logistics" else "buyer"
+        ls = o.get("logistics_status") or "none"
+        when = " ".join(p for p in (o.get("pickup_date") or "", o.get("pickup_time") or "") if p) or "TBD"
+        loc = o.get("pickup_location") or "TBD"
+        pay = (o.get("payment_method") or "TBD").replace("_", " ")
+        if ls == "confirmed":
+            return (
+                f"CALL CONTEXT: outbound delivery confirmation call to the {role} for order #{o['id']} "
+                f"({o['quantity_tonnes']} tonnes of {o['crop']}). Confirmed terms: {when} at {loc}, payment by {pay}. Wrap up politely."
+            )
+        if ls == "escalated":
+            return (
+                f"CALL CONTEXT: outbound delivery escalation call to the {role} for order #{o['id']}. "
+                "No agreement was reached on delivery/payment after three rounds. Say a Vox team member will follow up."
+            )
+        return (
+            f"CALL CONTEXT: outbound delivery/payment negotiation call to the {role} for order #{o['id']} "
+            f"({o['quantity_tonnes']} tonnes of {o['crop']}, round {o.get('logistics_rounds') or 1} of 3). "
+            f"The {other} proposed date/time={when}, location={loc}, payment={pay}. "
+            "If it works, call set_order_logistics(order_id, accept=true). If not, collect their counter date, time, "
+            "location, or payment method and call set_order_logistics(order_id, accept=false, ...)."
+        )
     if oid and purpose == "buyer_counter":
         o = config.store.get_order(oid)
         if not o:

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from vox import config
-from vox.domain.haggle import buyer_negotiate, haggle
+from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
 from vox.services.tasks import spawn_bg
 from vox.services.telephony import trigger_buyer_notification, trigger_farmer_callback
 
@@ -123,14 +123,17 @@ TOOLS = [
     {
         "name": "set_order_logistics",
         "description": (
-            "Save pickup date/window, pickup location, and payment method on a confirmed or active order. "
-            "Call this once the caller confirms pickup and payment details."
+            "Propose, counter, or confirm delivery date, time, location, and payment method on a confirmed order. "
+            "Set accept=true if the caller agrees to the latest proposal; otherwise provide the new/countered terms. "
+            "Vox automatically calls the other party back to confirm or haggle (up to 3 rounds, then escalates)."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "order_id": {"type": "integer"},
+                "accept": {"type": "boolean"},
                 "pickup_date": {"type": "string"},
+                "pickup_time": {"type": "string"},
                 "pickup_location": {"type": "string"},
                 "payment_method": {
                     "type": "string",
@@ -392,27 +395,32 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         order = config.store.get_order(oid)
         if not order:
             return {"ok": False, "reason": "order not found"}
-        if order.get("farmer_phone") != phone and order.get("buyer_phone") != phone:
+        is_seller = order.get("farmer_phone") == phone
+        is_buyer = order.get("buyer_phone") == phone
+        if not (is_seller or is_buyer):
             return {"ok": False, "reason": "you are not part of this order"}
 
-        updates: dict[str, Any] = {}
-        if a.get("pickup_date"):
-            updates["pickup_date"] = str(a["pickup_date"]).strip()
-        if a.get("pickup_location"):
-            updates["pickup_location"] = str(a["pickup_location"]).strip()
-        if a.get("payment_method"):
-            pm = str(a["payment_method"]).strip().lower().replace(" ", "_")
-            updates["payment_method"] = pm
-        if not updates:
-            return {"ok": False, "reason": "provide at least one of pickup_date, pickup_location, or payment_method"}
-
-        updated = config.store.update_order(oid, **updates)
-        return {
-            "ok": True,
-            "order_id": oid,
-            "pickup_date": updated.get("pickup_date"),
-            "pickup_location": updated.get("pickup_location"),
-            "payment_method": updated.get("payment_method"),
-        }
+        actor = "farmer" if is_seller else "buyer"
+        result = propose_logistics(
+            order,
+            actor,
+            accept=bool(a.get("accept", False)),
+            pickup_date=a.get("pickup_date"),
+            pickup_time=a.get("pickup_time"),
+            pickup_location=a.get("pickup_location"),
+            payment_method=a.get("payment_method"),
+        )
+        action = result.get("action")
+        if action == "call_buyer":
+            trigger_buyer_notification(oid, purpose="buyer_logistics")
+        elif action == "call_farmer":
+            trigger_farmer_callback(oid, purpose="farmer_logistics")
+        elif action in ("confirmed", "escalate"):
+            # Notify the other party of the final delivery/payment outcome.
+            if actor == "farmer":
+                trigger_buyer_notification(oid, purpose="buyer_logistics")
+            else:
+                trigger_farmer_callback(oid, purpose="farmer_logistics")
+        return result
 
     return {"ok": False, "reason": "unknown tool"}

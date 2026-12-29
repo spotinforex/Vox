@@ -390,11 +390,11 @@ async def ws_endpoint(ws: WebSocket):
                 }
                 fields = {}
                 if oid:
-                    if purpose in ("farmer_offer", "farmer_result"):
+                    if purpose in ("farmer_offer", "farmer_result", "farmer_logistics"):
                         config.store.update_order(s["order_id"], farmer_answered=True)
                         if s["order_id"] in t_created_mono:
                             fields["ring_to_connect_ms"] = ms(t_created_mono.pop(s["order_id"]))
-                    elif purpose in ("buyer_result", "buyer_counter"):
+                    elif purpose in ("buyer_result", "buyer_counter", "buyer_logistics"):
                         config.store.update_order(s["order_id"], buyer_answered=True, buyer_notify_status="delivered")
                 ev(
                     "call_setup",

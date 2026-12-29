@@ -228,3 +228,170 @@ def buyer_negotiate(order: dict, price: float | None = None, *, accept: bool = F
         "round": rounds,
         "next_round": rounds + 1,
     }
+
+
+def _norm_payment(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip().lower().replace(" ", "_")
+    return s or None
+
+
+def propose_logistics(
+    order: dict,
+    actor: str,
+    *,
+    accept: bool = False,
+    pickup_date: str | None = None,
+    pickup_time: str | None = None,
+    pickup_location: str | None = None,
+    payment_method: str | None = None,
+) -> dict:
+    """Negotiate delivery date, time, location, and payment method up to 3 rounds, then escalate."""
+    if actor not in ("farmer", "buyer"):
+        return {"ok": False, "reason": "actor must be farmer or buyer"}
+
+    log_status = order.get("logistics_status") or "none"
+    if log_status == "confirmed":
+        return {
+            "ok": True,
+            "action": "already_confirmed",
+            "pickup_date": order.get("pickup_date"),
+            "pickup_time": order.get("pickup_time"),
+            "pickup_location": order.get("pickup_location"),
+            "payment_method": order.get("payment_method"),
+        }
+    if log_status == "escalated":
+        return {"ok": True, "action": "already_escalated"}
+    if actor == "farmer" and log_status == "awaiting_buyer":
+        return {
+            "ok": True,
+            "action": "waiting_for_buyer",
+            "message": "Your delivery proposal has already been sent to the buyer. We will call you back shortly.",
+        }
+    if actor == "buyer" and log_status == "awaiting_farmer":
+        return {
+            "ok": True,
+            "action": "waiting_for_farmer",
+            "message": "Your delivery counter-proposal has already been sent to the seller. We will call you back shortly.",
+        }
+
+    new_date = str(pickup_date).strip() if pickup_date else order.get("pickup_date")
+    new_time = str(pickup_time).strip() if pickup_time else order.get("pickup_time")
+    new_loc = str(pickup_location).strip() if pickup_location else order.get("pickup_location")
+    new_pay = _norm_payment(payment_method) or order.get("payment_method")
+    rounds = int(order.get("logistics_rounds") or 0)
+    history = list(order.get("logistics_history") or [])
+
+    if accept:
+        history.append(
+            {
+                "round": max(1, rounds),
+                "actor": actor,
+                "pickup_date": new_date,
+                "pickup_time": new_time,
+                "pickup_location": new_loc,
+                "payment_method": new_pay,
+                "action": "accept",
+                "ts": round(time.time(), 3),
+            }
+        )
+        config.store.update_order(
+            order["id"],
+            pickup_date=new_date,
+            pickup_time=new_time,
+            pickup_location=new_loc,
+            payment_method=new_pay,
+            logistics_status="confirmed",
+            logistics_rounds=max(1, rounds),
+            logistics_history=history,
+        )
+        ev(
+            "logistics_confirmed",
+            order_id=order["id"],
+            actor=actor,
+            rounds=max(1, rounds),
+            pickup_date=new_date,
+            pickup_time=new_time,
+            payment_method=new_pay,
+        )
+        return {
+            "ok": True,
+            "action": "confirmed",
+            "round": max(1, rounds),
+            "pickup_date": new_date,
+            "pickup_time": new_time,
+            "pickup_location": new_loc,
+            "payment_method": new_pay,
+        }
+
+    if not any([pickup_date, pickup_time, pickup_location, payment_method]):
+        return {
+            "ok": False,
+            "reason": "provide accept=true or at least one of pickup_date, pickup_time, pickup_location, payment_method",
+        }
+
+    if rounds >= MAX_NEGOTIATION_ROUNDS:
+        history.append(
+            {
+                "round": rounds,
+                "actor": actor,
+                "pickup_date": new_date,
+                "pickup_time": new_time,
+                "pickup_location": new_loc,
+                "payment_method": new_pay,
+                "action": "escalate",
+                "ts": round(time.time(), 3),
+            }
+        )
+        reason = (
+            f"No agreement on delivery date, time, or payment method after {MAX_NEGOTIATION_ROUNDS} rounds."
+        )
+        config.store.update_order(
+            order["id"],
+            pickup_date=new_date,
+            pickup_time=new_time,
+            pickup_location=new_loc,
+            payment_method=new_pay,
+            logistics_status="escalated",
+            logistics_history=history,
+            escalation_reason=reason,
+            escalated_at=time.time(),
+        )
+        ev("logistics_escalated", order_id=order["id"], actor=actor, rounds=rounds)
+        return {"ok": True, "action": "escalate", "round": rounds}
+
+    next_round = rounds + 1
+    next_status = "awaiting_buyer" if actor == "farmer" else "awaiting_farmer"
+    next_action = "call_buyer" if actor == "farmer" else "call_farmer"
+    history.append(
+        {
+            "round": next_round,
+            "actor": actor,
+            "pickup_date": new_date,
+            "pickup_time": new_time,
+            "pickup_location": new_loc,
+            "payment_method": new_pay,
+            "action": "propose",
+            "ts": round(time.time(), 3),
+        }
+    )
+    config.store.update_order(
+        order["id"],
+        pickup_date=new_date,
+        pickup_time=new_time,
+        pickup_location=new_loc,
+        payment_method=new_pay,
+        logistics_status=next_status,
+        logistics_rounds=next_round,
+        logistics_history=history,
+    )
+    return {
+        "ok": True,
+        "action": next_action,
+        "round": next_round,
+        "pickup_date": new_date,
+        "pickup_time": new_time,
+        "pickup_location": new_loc,
+        "payment_method": new_pay,
+    }

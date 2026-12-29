@@ -53,8 +53,12 @@ def _serialize_order(o: dict) -> dict:
         "buyer_notify_status": o["buyer_notify_status"],
         "buyer_sms_body": o["buyer_sms_body"],
         "pickup_date": o.get("pickup_date"),
+        "pickup_time": o.get("pickup_time"),
         "pickup_location": o.get("pickup_location"),
         "payment_method": o.get("payment_method"),
+        "logistics_status": o.get("logistics_status") or "none",
+        "logistics_rounds": o.get("logistics_rounds") or 0,
+        "logistics_history": o.get("logistics_history") or [],
         "created_at": o["created_at"],
         "updated_at": o["updated_at"],
     }
@@ -65,7 +69,11 @@ async def api_dashboard():
     listings = [_serialize_listing(l) for l in config.store.list_all_listings()]
     orders = [_serialize_order(o) for o in config.store.list_all_orders()]
     escalations = [
-        o for o in orders if o["status"] in ("escalated", "callback_failed") or o.get("buyer_notify_status") == "sms_failed"
+        o
+        for o in orders
+        if o["status"] in ("escalated", "callback_failed")
+        or o.get("logistics_status") == "escalated"
+        or o.get("buyer_notify_status") == "sms_failed"
     ]
     summary = {
         "registered_users": config.store.count_users(),
