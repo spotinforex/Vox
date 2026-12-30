@@ -84,6 +84,27 @@ class Store:
                     updated_at REAL NOT NULL,
                     FOREIGN KEY (listing_id) REFERENCES listings(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS call_logs (
+                    call_sid TEXT PRIMARY KEY,
+                    phone TEXT,
+                    order_id INTEGER,
+                    purpose TEXT NOT NULL DEFAULT 'inbound',
+                    direction TEXT NOT NULL DEFAULT 'inbound',
+                    started_at REAL NOT NULL,
+                    ended_at REAL,
+                    duration_s REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS call_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    call_sid TEXT NOT NULL,
+                    turn INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL CHECK (role IN ('caller', 'agent', 'tool')),
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (call_sid) REFERENCES call_logs(call_sid) ON DELETE CASCADE
+                );
                 """
             )
             # Safe additive migration for existing SQLite databases
@@ -520,6 +541,113 @@ class Store:
                 """
             ).fetchall()
             return [self._decode_order(r) for r in rows if r]  # type: ignore[misc]
+
+    # ---------- Call Transcripts ----------
+    def start_call_log(
+        self,
+        call_sid: str,
+        phone: str | None,
+        *,
+        order_id: int | None = None,
+        purpose: str = "inbound",
+        direction: str = "inbound",
+    ) -> None:
+        if not call_sid:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO call_logs (call_sid, phone, order_id, purpose, direction, started_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(call_sid) DO UPDATE SET
+                    phone = COALESCE(excluded.phone, call_logs.phone),
+                    order_id = COALESCE(excluded.order_id, call_logs.order_id),
+                    purpose = excluded.purpose,
+                    direction = excluded.direction
+                """,
+                (call_sid, phone, order_id, purpose, direction, time.time()),
+            )
+
+    def link_call_to_order(self, call_sid: str | None, order_id: int) -> None:
+        if not call_sid:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE call_logs SET order_id = ? WHERE call_sid = ?",
+                (order_id, call_sid),
+            )
+
+    def end_call_log(self, call_sid: str | None, duration_s: float) -> None:
+        if not call_sid:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE call_logs SET ended_at = ?, duration_s = ? WHERE call_sid = ?",
+                (time.time(), duration_s, call_sid),
+            )
+
+    def append_call_message(self, call_sid: str | None, role: str, content: str, turn: int = 0) -> None:
+        if not call_sid or not content:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO call_messages (call_sid, turn, role, content, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (call_sid, turn, role, str(content), time.time()),
+            )
+
+    def get_call_log(self, call_sid: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                       (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                FROM call_logs c
+                LEFT JOIN users u ON u.phone = c.phone
+                WHERE c.call_sid = ?
+                """,
+                (call_sid,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_call_messages(self, call_sid: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, call_sid, turn, role, content, created_at FROM call_messages WHERE call_sid = ? ORDER BY id ASC",
+                (call_sid,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_call_logs(self, limit: int = 40, order_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if order_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                           (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                    FROM call_logs c
+                    LEFT JOIN users u ON u.phone = c.phone
+                    WHERE c.order_id = ?
+                    ORDER BY c.started_at DESC
+                    LIMIT ?
+                    """,
+                    (order_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                           (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                    FROM call_logs c
+                    LEFT JOIN users u ON u.phone = c.phone
+                    ORDER BY c.started_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
 
 def create_store(

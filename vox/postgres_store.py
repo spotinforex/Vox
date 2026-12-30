@@ -594,3 +594,116 @@ class PostgresStore:
             return [self._decode_order(r) for r in rows if r]
 
         return self._run(_op)  # type: ignore[return-value]
+
+    # ---------- Call Transcripts ----------
+    def start_call_log(
+        self,
+        call_sid: str,
+        phone: str | None,
+        *,
+        order_id: int | None = None,
+        purpose: str = "inbound",
+        direction: str = "inbound",
+    ) -> None:
+        if not call_sid:
+            return
+        self._run(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO call_logs (call_sid, phone, order_id, purpose, direction, started_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (call_sid) DO UPDATE SET
+                    phone = COALESCE(EXCLUDED.phone, call_logs.phone),
+                    order_id = COALESCE(EXCLUDED.order_id, call_logs.order_id),
+                    purpose = EXCLUDED.purpose,
+                    direction = EXCLUDED.direction
+                """,
+                (call_sid, phone, order_id, purpose, direction, time.time()),
+            )
+        )
+
+    def link_call_to_order(self, call_sid: str | None, order_id: int) -> None:
+        if not call_sid:
+            return
+        self._run(
+            lambda conn: conn.execute(
+                "UPDATE call_logs SET order_id = %s WHERE call_sid = %s",
+                (order_id, call_sid),
+            )
+        )
+
+    def end_call_log(self, call_sid: str | None, duration_s: float) -> None:
+        if not call_sid:
+            return
+        self._run(
+            lambda conn: conn.execute(
+                "UPDATE call_logs SET ended_at = %s, duration_s = %s WHERE call_sid = %s",
+                (time.time(), duration_s, call_sid),
+            )
+        )
+
+    def append_call_message(self, call_sid: str | None, role: str, content: str, turn: int = 0) -> None:
+        if not call_sid or not content:
+            return
+        self._run(
+            lambda conn: conn.execute(
+                """
+                INSERT INTO call_messages (call_sid, turn, role, content, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (call_sid, turn, role, str(content), time.time()),
+            )
+        )
+
+    def get_call_log(self, call_sid: str) -> dict[str, Any] | None:
+        def _op(conn):
+            return conn.execute(
+                """
+                SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                       (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                FROM call_logs c
+                LEFT JOIN users u ON u.phone = c.phone
+                WHERE c.call_sid = %s
+                """,
+                (call_sid,),
+            ).fetchone()
+
+        return self._run(_op)
+
+    def get_call_messages(self, call_sid: str) -> list[dict[str, Any]]:
+        def _op(conn):
+            return conn.execute(
+                "SELECT id, call_sid, turn, role, content, created_at FROM call_messages WHERE call_sid = %s ORDER BY id ASC",
+                (call_sid,),
+            ).fetchall()
+
+        return self._run(_op)
+
+    def list_call_logs(self, limit: int = 40, order_id: int | None = None) -> list[dict[str, Any]]:
+        def _op(conn):
+            if order_id is not None:
+                return conn.execute(
+                    """
+                    SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                           (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                    FROM call_logs c
+                    LEFT JOIN users u ON u.phone = c.phone
+                    WHERE c.order_id = %s
+                    ORDER BY c.started_at DESC
+                    LIMIT %s
+                    """,
+                    (order_id, limit),
+                ).fetchall()
+            return conn.execute(
+                """
+                SELECT c.*, u.name AS caller_name, u.role AS caller_role,
+                       (SELECT COUNT(*) FROM call_messages m WHERE m.call_sid = c.call_sid) AS message_count
+                FROM call_logs c
+                LEFT JOIN users u ON u.phone = c.phone
+                ORDER BY c.started_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+
+        return self._run(_op)

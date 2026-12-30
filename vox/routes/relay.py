@@ -78,6 +78,14 @@ def msg_field(resp, key: str):
     return resp.messages[-1].get(key) if resp.messages else None
 
 
+def _safe_transcript(fn, *args, **kwargs) -> None:
+    """Persist transcript events without ever crashing a live voice call."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as err:
+        ev("transcript_error", error=repr(err)[:200])
+
+
 async def emit(ws: WebSocket, s: dict, tok: str, state: dict, t_prompt: float, turn: int) -> None:
     """Send one piece of reply text to Twilio and record time-to-first-word."""
     if not state["first_sent"]:
@@ -86,6 +94,7 @@ async def emit(ws: WebSocket, s: dict, tok: str, state: dict, t_prompt: float, t
         s["first_token_ms"].append(first_ms)
         ev("first_token", call_sid=s["call_sid"], turn=turn, ms_since_prompt=first_ms)
     state["chars"] += len(tok)
+    state.setdefault("text_parts", []).append(tok)
     await send_text(ws, tok, False)
 
 
@@ -275,7 +284,7 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         user_text = f'(You were interrupted. The caller only heard: "{s["heard"]}")\n{user_text}'
         s["heard"] = None
 
-    state = {"first_sent": False, "filler_sent": False, "chars": 0}
+    state = {"first_sent": False, "filler_sent": False, "chars": 0, "text_parts": []}
     rounds, tools_used, outputs, submitted_ids = 0, [], None, set()
     filler_task = spawn_bg(_maybe_send_filler(ws, s, state, turn))
     try:
@@ -360,6 +369,16 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
                     s["serious_active"] = True
                 if tc.function.name in SERIOUS_DONE_TOOLS and out.get("ok") is True:
                     s["serious_completed"] = True
+                linked_oid = out.get("order_id") or s.get("order_id")
+                if linked_oid and out.get("ok") is not False:
+                    _safe_transcript(config.store.link_call_to_order, sid, int(linked_oid))
+                _safe_transcript(
+                    config.store.append_call_message,
+                    sid,
+                    "tool",
+                    f"{tc.function.name}({json.dumps(tc.function.parsed_arguments, default=str)}) -> {json.dumps(out, default=str)}",
+                    turn,
+                )
                 ev(
                     "tool",
                     call_sid=sid,
@@ -383,6 +402,9 @@ async def _respond(ws: WebSocket, s: dict, user_text: str, t_prompt: float, turn
         else:
             s["mishear_count"] = 0
         await send_text(ws, "", True)
+        reply_text = "".join(state.get("text_parts") or []).strip()
+        if reply_text:
+            _safe_transcript(config.store.append_call_message, sid, "agent", reply_text, turn)
         s["t_last_done"] = time.perf_counter()
         ev("turn_done", call_sid=sid, turn=turn, total_ms=ms(t_prompt), rounds=rounds, tools=tools_used, chars=state["chars"])
     finally:
@@ -466,9 +488,18 @@ async def ws_endpoint(ws: WebSocket):
                     caller=mask(s["phone"]),
                     **fields,
                 )
+                _safe_transcript(
+                    config.store.start_call_log,
+                    s["call_sid"],
+                    s["phone"],
+                    order_id=s["order_id"],
+                    purpose=purpose,
+                    direction="outbound" if is_outbound else "inbound",
+                )
                 greeting = build_greeting(s)
                 s["auto_greeted"] = greeting
                 await send_text(ws, greeting, True)
+                _safe_transcript(config.store.append_call_message, s["call_sid"], "agent", greeting, 0)
                 s["t_last_done"] = time.perf_counter()
                 ev("auto_greeting", call_sid=s["call_sid"], purpose=purpose, chars=len(greeting))
                 s["thread_task"] = spawn_bg(_prewarm_thread(s))
@@ -477,17 +508,19 @@ async def ws_endpoint(ws: WebSocket):
                 gap = round((t - s["t_last_done"]) * 1000) if s["t_last_done"] else None
                 # gap = agent finished -> caller's next transcript arrived. Includes the caller listening,
                 # speaking and Twilio's speech-to-text, so it is not pure network latency.
+                prompt_text = msg.get("voicePrompt", "")
+                _safe_transcript(config.store.append_call_message, s["call_sid"], "caller", prompt_text, s["turn"] + 1)
                 ev(
                     "prompt",
                     call_sid=s["call_sid"],
                     turn=s["turn"] + 1,
-                    chars=len(msg.get("voicePrompt", "")),
+                    chars=len(prompt_text),
                     lang=msg.get("lang"),
                     gap_since_agent_done_ms=gap,
                 )
                 if s["task"] and not s["task"].done():
                     s["task"].cancel()
-                s["task"] = spawn_bg(respond(ws, s, msg.get("voicePrompt", ""), t))
+                s["task"] = spawn_bg(respond(ws, s, prompt_text, t))
             elif kind == "interrupt" and s:
                 spoken = msg.get("utteranceUntilInterrupt", "")
                 ev(
@@ -511,10 +544,12 @@ async def ws_endpoint(ws: WebSocket):
             if s.get("thread_task"):
                 s["thread_task"].cancel()
             ft = s["first_token_ms"]
+            dur_s = round(time.perf_counter() - s["t_start"], 1)
+            _safe_transcript(config.store.end_call_log, s["call_sid"], dur_s)
             ev(
                 "call_end",
                 call_sid=s["call_sid"],
-                duration_s=round(time.perf_counter() - s["t_start"], 1),
+                duration_s=dur_s,
                 turns=s["turn"],
                 first_token_p50_ms=round(statistics.median(ft)) if ft else None,
                 first_token_max_ms=max(ft) if ft else None,

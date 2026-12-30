@@ -329,6 +329,82 @@
 
     .table-wrap { overflow-x: auto; }
 
+    .link-btn {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+      margin-top: 5px;
+      color: var(--accent);
+      border-color: #99f6e4;
+      background: var(--accent-soft);
+    }
+    .link-btn:hover { background: #ccfbf1; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      width: min(760px, 100%);
+      max-height: 84vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+      overflow: hidden;
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-alt);
+    }
+
+    .modal-body {
+      padding: 14px 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .msg {
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .msg.caller { background: #f8fafc; border-color: #cbd5e1; margin-right: 40px; }
+    .msg.agent { background: var(--accent-soft); border-color: #99f6e4; margin-left: 40px; }
+    .msg.tool {
+      background: #fffbeb;
+      border-color: #fde68a;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      word-break: break-word;
+    }
+    .msg-meta {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 3px;
+      letter-spacing: 0.03em;
+    }
+
     @media (max-width: 1100px) {
       .grid-main { grid-template-columns: 1fr; }
       .kpis { grid-template-columns: repeat(2, 1fr); }
@@ -405,6 +481,27 @@
         </div>
         <div class="table-wrap" id="listingsBody"><div class="empty">No listings created yet.</div></div>
       </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">Recent Conversations <span class="count-chip" id="callsCountChip">0</span></div>
+        <div class="muted">Full transcripts saved from every buyer and seller call</div>
+      </div>
+      <div class="table-wrap" id="callsBody"><div class="empty">No conversations recorded yet.</div></div>
+    </section>
+  </div>
+
+  <div class="modal-backdrop" id="transcriptModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <div class="strong" id="modalTitle">Call Transcript</div>
+          <div class="muted" id="modalSubtitle"></div>
+        </div>
+        <button id="closeModalBtn" type="button">Close</button>
+      </div>
+      <div class="modal-body" id="modalBody"><div class="empty">Loading…</div></div>
     </div>
   </div>
 
@@ -522,6 +619,7 @@
                   <td>
                     <div class="strong mono">#${esc(o.id)} · ${esc(o.crop)}</div>
                     <div class="muted">${fmtQty(o.quantity_tonnes)} · L#${esc(o.listing_id)}</div>
+                    ${o.calls_count > 0 ? `<button class="link-btn" type="button" onclick="openOrderCalls(${Number(o.id)})">Transcript${o.calls_count === 1 ? "" : `s (${o.calls_count})`}</button>` : ""}
                   </td>
                   <td>
                     <div><span class="muted">B:</span> ${esc(o.buyer_name)} <span class="muted">(${esc(o.buyer_phone)})</span></div>
@@ -587,6 +685,106 @@
               `).join("")}
             </tbody>
           </table>`;
+      }
+
+      // Recent conversations table
+      const calls = data.calls || [];
+      document.getElementById("callsCountChip").textContent = calls.length;
+      const callsBody = document.getElementById("callsBody");
+      if (!calls.length) {
+        callsBody.innerHTML = `<div class="empty">No conversations recorded yet.</div>`;
+      } else {
+        callsBody.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Caller</th>
+                <th>Purpose</th>
+                <th>Order</th>
+                <th>Duration / Messages</th>
+                <th>Review</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${calls.map((c) => `
+                <tr>
+                  <td class="mono muted">${fmtTime(c.started_at)}</td>
+                  <td>
+                    <div class="strong">${esc(c.caller_name)}</div>
+                    <div class="muted">${esc(c.caller_phone)}${c.caller_role ? ` · ${esc(c.caller_role)}` : ""}</div>
+                  </td>
+                  <td>${badge(c.direction)} <span class="muted">${esc(labelStatus(c.purpose))}</span></td>
+                  <td class="mono">${c.order_id != null ? `#${esc(c.order_id)}` : `<span class="muted">—</span>`}</td>
+                  <td class="mono muted">${c.duration_s != null ? `${esc(c.duration_s)}s` : "live"} · ${esc(c.message_count)} msgs</td>
+                  <td><button class="link-btn" type="button" onclick="openTranscript('${esc(c.call_sid)}')">View transcript</button></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>`;
+      }
+    }
+
+    const modal = document.getElementById("transcriptModal");
+    const modalTitle = document.getElementById("modalTitle");
+    const modalSubtitle = document.getElementById("modalSubtitle");
+    const modalBody = document.getElementById("modalBody");
+
+    function closeModal() { modal.classList.remove("open"); }
+    document.getElementById("closeModalBtn").addEventListener("click", closeModal);
+    modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+
+    async function openTranscript(callSid) {
+      modalTitle.textContent = `Call Transcript`;
+      modalSubtitle.textContent = callSid;
+      modalBody.innerHTML = `<div class="empty">Loading transcript…</div>`;
+      modal.classList.add("open");
+      try {
+        const res = await fetch(`/api/calls/${encodeURIComponent(callSid)}`, { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.reason || "Not found");
+        const c = data.call;
+        modalTitle.textContent = `${c.caller_name} (${c.caller_phone}) · ${labelStatus(c.purpose)}`;
+        modalSubtitle.textContent = `${c.direction} · ${c.order_id != null ? `Order #${c.order_id} · ` : ""}${c.duration_s != null ? `${c.duration_s}s · ` : ""}${data.messages.length} messages`;
+        if (!data.messages.length) {
+          modalBody.innerHTML = `<div class="empty">No messages saved for this call.</div>`;
+          return;
+        }
+        modalBody.innerHTML = data.messages.map((m) => `
+          <div class="msg ${esc(m.role)}">
+            <div class="msg-meta">${esc(m.role === "agent" ? "Chika (Vox)" : m.role)} · Turn ${esc(m.turn)} · ${fmtTime(m.created_at)}</div>
+            <div>${esc(m.content)}</div>
+          </div>
+        `).join("");
+      } catch (err) {
+        modalBody.innerHTML = `<div class="empty">Could not load transcript: ${esc(err.message)}</div>`;
+      }
+    }
+
+    async function openOrderCalls(orderId) {
+      modalTitle.textContent = `Order #${orderId} Conversations`;
+      modalSubtitle.textContent = "Select a call to view its full transcript";
+      modalBody.innerHTML = `<div class="empty">Loading calls…</div>`;
+      modal.classList.add("open");
+      try {
+        const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/calls`, { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error("Could not load calls");
+        if (!data.calls.length) {
+          modalBody.innerHTML = `<div class="empty">No calls linked to Order #${esc(orderId)} yet.</div>`;
+          return;
+        }
+        modalBody.innerHTML = data.calls.map((c) => `
+          <div class="msg caller" style="margin-right:0;display:flex;justify-content:space-between;align-items:center;gap:10px">
+            <div>
+              <div class="strong">${esc(c.caller_name)} (${esc(c.caller_phone)}) · ${esc(labelStatus(c.purpose))}</div>
+              <div class="muted">${fmtTime(c.started_at)} · ${esc(c.direction)} · ${esc(c.message_count)} messages${c.duration_s != null ? ` · ${esc(c.duration_s)}s` : ""}</div>
+            </div>
+            <button class="link-btn" type="button" onclick="openTranscript('${esc(c.call_sid)}')">Open</button>
+          </div>
+        `).join("");
+      } catch (err) {
+        modalBody.innerHTML = `<div class="empty">Could not load order calls: ${esc(err.message)}</div>`;
       }
     }
 

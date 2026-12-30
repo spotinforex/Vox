@@ -88,8 +88,36 @@ CREATE INDEX IF NOT EXISTS idx_orders_buyer_phone ON orders (buyer_phone);
 CREATE INDEX IF NOT EXISTS idx_orders_listing_id ON orders (listing_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
 
+-- Call transcripts for operator review in the dashboard
+CREATE TABLE IF NOT EXISTS call_logs (
+    call_sid TEXT PRIMARY KEY,
+    phone TEXT,
+    order_id BIGINT,
+    purpose TEXT NOT NULL DEFAULT 'inbound',
+    direction TEXT NOT NULL DEFAULT 'inbound',
+    started_at DOUBLE PRECISION NOT NULL,
+    ended_at DOUBLE PRECISION,
+    duration_s DOUBLE PRECISION
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_logs_order_id ON call_logs (order_id);
+CREATE INDEX IF NOT EXISTS idx_call_logs_started_at ON call_logs (started_at DESC);
+
+CREATE TABLE IF NOT EXISTS call_messages (
+    id BIGSERIAL PRIMARY KEY,
+    call_sid TEXT NOT NULL REFERENCES call_logs(call_sid) ON DELETE CASCADE,
+    turn INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL CHECK (role IN ('caller', 'agent', 'tool')),
+    content TEXT NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_messages_call_sid ON call_messages (call_sid, id);
+
 -- Lock down Supabase PostgREST public access (anon/authenticated roles).
 -- The FastAPI server connects via DATABASE_URL (server-side Postgres role), which bypasses RLS.
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE listings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE call_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE call_messages ENABLE ROW LEVEL SECURITY;
