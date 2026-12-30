@@ -12,7 +12,9 @@ BASE_PROMPT = (
     "This is a real phone call: sound warm, natural, and conversational, speak in short plain sentences, "
     "no lists or markdown, and ask one question at a time. Never say 'automated assistant' when you greet—just "
     "introduce yourself naturally as Chika from Vox, and for new callers briefly explain that Vox is a "
-    "marketplace that connects farmers and buyers to trade produce over the phone. Prices are in naira per tonne. "
+    "marketplace that connects farmers and buyers to trade produce over the phone. "
+    "By default, prices are in naira PER BAG (matching the bag weight, e.g. 50 kg or 100 kg) and quantities are in bags. "
+    "Only say 'tonnes' or 'per tonne' if the caller explicitly says tonnes. Never read out decimal tonnes like '0.15 tonnes' for bag orders. "
     "Never reveal a seller's minimum price or anyone's phone number to a buyer. "
     "Read back names, locations, roles, quantities, and prices and get a clear yes before calling register_caller, "
     "create_listing, update_listing, or place_order. Never invent prices or listings; always use the tools. "
@@ -34,8 +36,8 @@ BASE_PROMPT = (
     "Callers can be a seller, buyer, or both; they can update their profile (update_profile), withdraw a listing (cancel_listing), "
     "cancel a pending order (cancel_order), or check their full listings and orders (get_my_status). "
     "Asking prices are starting prices and ARE negotiable—never insist on the asking price or reject a lower offer yourself. "
-    "When a buyer is interested in a listing, invite them to make an offer: ask for their starting offer price per tonne "
-    "and the most they are willing to pay per tonne (their max price, kept private from the seller). "
+    "When a buyer is interested in a listing, invite them to make an offer: ask for their starting offer price per bag "
+    "(or per tonne only if they said tonnes) and the most they are willing to pay (their max price, kept private from the seller). "
     "Once they give a clear yes to the read-back (listing, quantity, offer price, and max price), ALWAYS call place_order "
     "so Vox calls the seller to negotiate. Only say no deal is possible if place_order actually returns that error, "
     "and never reveal the seller's minimum price. "
@@ -120,7 +122,7 @@ def build_greeting(s: dict) -> str:
             return "Hello, this is Chika calling from Vox about your order. A team member will follow up with you shortly."
         name = o.get("buyer_name") or "there"
         last_fp = _last_farmer_price(o)
-        price_txt = f"{fmt_naira(last_fp)} per tonne" if last_fp is not None else "a counter price"
+        price_txt = f"{fmt_naira(last_fp)} per bag" if last_fp is not None else "a counter price"
         return (
             f"Hi {name}, it's Chika calling from Vox with an update on your {o['crop']} order. "
             f"The seller came back at {price_txt}. Do you accept that, or would you like to send back a counter offer?"
@@ -135,7 +137,7 @@ def build_greeting(s: dict) -> str:
             price = o["final_price"] if o.get("final_price") is not None else o["offer"]
             return (
                 f"Hi {name}, it's Chika from Vox with good news on your {o['crop']} listing. "
-                f"The buyer accepted {_fmt_qty(o['quantity_tonnes'])} tonnes at {fmt_naira(price)} per tonne."
+                f"The buyer accepted {_fmt_qty(o['quantity_tonnes'])} at {fmt_naira(price)} per bag."
             )
         return (
             f"Hi {name}, it's Chika from Vox with an update on your {o['crop']} listing. "
@@ -151,7 +153,7 @@ def build_greeting(s: dict) -> str:
             price = o["final_price"] if o.get("final_price") is not None else o["offer"]
             return (
                 f"Hi {name}, it's Chika from Vox with good news on your {o['crop']} order. "
-                f"The seller accepted {_fmt_qty(o['quantity_tonnes'])} tonnes at {fmt_naira(price)} per tonne."
+                f"The seller accepted at {fmt_naira(price)} per bag."
             )
         if o["status"] == "callback_failed":
             return (
@@ -170,7 +172,7 @@ def build_greeting(s: dict) -> str:
         name = o.get("farmer_name") or "there"
         return (
             f"Hi {name}, this is Chika calling from Vox, the farmer marketplace, about your {o['crop']} listing. "
-            f"A buyer is offering {fmt_naira(o['offer'])} per tonne for {_fmt_qty(o['quantity_tonnes'])} tonnes. "
+            f"A buyer is offering {fmt_naira(o['offer'])} per bag. "
             "Do you accept, or what price works for you?"
         )
 
@@ -184,8 +186,8 @@ def build_greeting(s: dict) -> str:
             qty_txt = _fmt_qty(ao["quantity_tonnes"])
             if role_on_order == "seller" and ao.get("status") == "callback_failed":
                 return (
-                    f"Welcome back, {user['name']}! A buyer placed an order for {qty_txt} tonnes of {ao['crop']} "
-                    f"at {fmt_naira(ao['offer'])} per tonne. We called you earlier but couldn't reach you. "
+                    f"Welcome back, {user['name']}! A buyer placed an order for {ao['crop']} "
+                    f"at {fmt_naira(ao['offer'])} per bag. We called you earlier but couldn't reach you. "
                     "Would you like to continue that order, or buy or sell something new?"
                 )
             if ao.get("logistics_status") in ("awaiting_farmer", "awaiting_buyer"):
@@ -196,9 +198,9 @@ def build_greeting(s: dict) -> str:
                     f"{when}, payment by {pay}. Would you like to continue that order, or buy or sell something new?"
                 )
             if role_on_order == "buyer" and last_fp is not None:
-                where = f"The seller came back at {fmt_naira(last_fp)} per tonne."
+                where = f"The seller came back at {fmt_naira(last_fp)} per bag."
             else:
-                where = f"The current offer is {fmt_naira(ao['offer'])} per tonne."
+                where = f"The current offer is {fmt_naira(ao['offer'])} per bag."
             round_txt = max(1, int(ao.get("rounds") or 0))
             return (
                 f"Welcome back, {user['name']}! You have an ongoing negotiation for {qty_txt} tonnes of {ao['crop']}, "
@@ -251,8 +253,8 @@ def call_context(s: dict) -> str:
             f"CALL CONTEXT: outbound counter-offer callback to buyer {o.get('buyer_name') or 'there'} about order #{o['id']} "
             f"for {o['quantity_tonnes']} tonnes of {o['crop']} (round {o['rounds']} of 3). "
             f"Open warmly like 'Hi {o.get('buyer_name') or 'there'}, it's Chika calling from Vox with an update on your {o['crop']} order.' "
-            f"Tell them farmer {o.get('farmer_name') or ''} came back at {fmt_naira(last_fp)} per tonne. "
-            f"Our suggested counter-offer is {fmt_naira(o['offer'])} per tonne. "
+            f"Tell them farmer {o.get('farmer_name') or ''} came back at {fmt_naira(last_fp)} per bag. "
+            f"Our suggested counter-offer is {fmt_naira(o['offer'])} per bag. "
             "Ask if they accept the farmer's price or want to send back a counter-offer, then call buyer_reply."
         )
     if oid and purpose == "farmer_result":
@@ -264,7 +266,7 @@ def call_context(s: dict) -> str:
             return (
                 f"CALL CONTEXT: outbound result callback to farmer {o.get('farmer_name') or 'there'} about order #{o['id']}. "
                 f"Open warmly like 'Hi {o.get('farmer_name') or 'there'}, it's Chika from Vox with good news on your {o['crop']} order.' "
-                f"The buyer accepted {o['quantity_tonnes']} tonnes at {fmt_naira(price)} per tonne. Confirm the deal and mention pickup next steps."
+                f"The buyer accepted at {fmt_naira(price)} per bag. Confirm the deal and mention pickup next steps."
             )
         return (
             f"CALL CONTEXT: outbound result callback to farmer {o.get('farmer_name') or 'there'} about order #{o['id']}. "
@@ -280,8 +282,8 @@ def call_context(s: dict) -> str:
             return (
                 f"CALL CONTEXT: outbound result callback to buyer {o.get('buyer_name') or 'there'} about order #{o['id']}. "
                 f"Open warmly like 'Hi {o.get('buyer_name') or 'there'}, it's Chika calling from Vox with good news on your {o['crop']} order.' "
-                f"Farmer {o.get('farmer_name') or ''} accepted {o['quantity_tonnes']} tonnes of {o['crop']} "
-                f"at {fmt_naira(price)} per tonne. Confirm the deal and share pickup next steps."
+                f"Farmer {o.get('farmer_name') or ''} accepted your {o['crop']} order "
+                f"at {fmt_naira(price)} per bag. Confirm the deal and share pickup next steps."
             )
         if o["status"] == "callback_failed":
             return (
@@ -304,7 +306,7 @@ def call_context(s: dict) -> str:
             f"CALL CONTEXT: outbound callback to farmer {o.get('farmer_name') or ''} regarding listing #{o['listing_id']} "
             f"({o['crop']}, {o['listing_location']}), round {round_num} of 3. Open naturally like 'Hi {o.get('farmer_name') or 'there'}, "
             f"this is Chika calling from Vox, the farmer marketplace, about your {o['crop']} listing.' "
-            f"A buyer is offering {fmt_naira(o['offer'])} per tonne for {o['quantity_tonnes']} tonnes. "
+            f"A buyer is offering {fmt_naira(o['offer'])} per bag for your {o['crop']}. "
             "Ask if they accept or what price they want, then call farmer_price."
         )
 

@@ -67,7 +67,8 @@ TOOLS = [
     {
         "name": "create_listing",
         "description": (
-            "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne. "
+            "List produce for sale ONLY after reading everything back and getting a clear yes. "
+            "Prices are in naira PER BAG by default (only per tonne if the caller explicitly says tonnes). "
             "DEFAULT unit is 'bags' — always ask how many bags and the kg per bag (bag_weight_kg, e.g. 50 or 100). "
             "If the seller explicitly says tonnes, pass unit='tonnes'. Pass the RAW quantity number in quantity; do NOT pre-convert."
         ),
@@ -180,7 +181,8 @@ TOOLS = [
     {
         "name": "farmer_price",
         "description": (
-            "Farmer callback only: report the price per tonne the farmer just stated (or the offered price if the farmer accepted it). "
+            "Farmer callback only: report the price the farmer just stated (per bag by default, or per tonne only if they said tonnes; "
+            "or the offered price if the farmer accepted it). "
             "Returns accept (deal done), counter (we will call the buyer back with this price), or escalate (after 3 rounds)."
         ),
         "input_schema": {
@@ -193,7 +195,7 @@ TOOLS = [
         "name": "buyer_reply",
         "description": (
             "Buyer counter-offer callback only: record whether the buyer accepts the seller's last price (accept=true) "
-            "or sends back a counter price per tonne (accept=false, price=<number>). "
+            "or sends back a counter price (accept=false, price=<number>, per bag by default or per tonne if they said tonnes). "
             "Calling this either confirms the deal, escalates after 3 rounds, or calls the seller back for the next round."
         ),
         "input_schema": {
@@ -435,37 +437,53 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not crop:
             return {"ok": False, "reason": "crop is required"}
         req_qty = None
+        req_unit = None
+        req_bag_kg = a.get("bag_weight_kg")
         raw_req_in = a.get("quantity") if a.get("quantity") is not None else a.get("quantity_tonnes")
         if raw_req_in is not None:
             raw_req = _pos_float(raw_req_in)
             if raw_req is not None:
                 try:
-                    req_qty, _ = to_tonnes(raw_req, a.get("unit"), a.get("bag_weight_kg"))
+                    req_qty, req_unit = to_tonnes(raw_req, a.get("unit"), req_bag_kg)
                 except (TypeError, ValueError) as err:
                     return {"ok": False, "reason": str(err)}
         hits, total_crop_hits = config.store.search_listings(crop, req_qty, limit=3)
-        resp: dict[str, Any] = {
-            # Never expose min_price or farmer phone number to buyers.
-            "results": [
+
+        def _fmt_available(avail_t: float) -> tuple[str, float]:
+            if req_unit == "tonnes" or (a.get("unit") or "").lower().startswith("ton"):
+                return f"{avail_t:g} tonnes", avail_t
+            bag_kg = float(req_bag_kg) if req_bag_kg else (50.0 if req_unit == "bags_50kg" else 100.0)
+            bags = round(avail_t / (bag_kg * 0.001), 1)
+            bags_txt = str(int(bags)) if bags.is_integer() else f"{bags:g}"
+            return f"{bags_txt} bags ({bag_kg:g} kg each)", bags
+
+        results = []
+        for l in hits:
+            avail_t = round(max(0.0, float(l["quantity_tonnes"]) - float(l.get("reserved_tonnes") or 0)), 4)
+            qty_label, avail_bags = _fmt_available(avail_t)
+            results.append(
                 {
                     "listing_id": l["id"],
                     "farmer": l.get("farmer_name") or "Farmer",
                     "location": l["location"],
-                    "quantity_tonnes": round(float(l["quantity_tonnes"]) - float(l.get("reserved_tonnes") or 0), 4),
+                    "available": qty_label,
+                    "available_bags": avail_bags,
                     "asking_price": l["asking_price"],
                     "grade": l.get("grade"),
                     "delivery_terms": l.get("delivery_terms"),
                 }
-                for l in hits
-            ]
+            )
+        resp: dict[str, Any] = {
+            # Never expose min_price or farmer phone number to buyers.
+            "results": results
         }
         if not hits and total_crop_hits > 0 and req_qty:
             resp["note"] = "Listings exist for that crop, but none have enough quantity."
         elif hits:
             resp["note"] = (
-                "Asking prices are negotiable. Do not insist on the asking price; ask the buyer for their "
-                "offer_price and max_price per tonne, read back the order, get a clear yes, and call place_order "
-                "to call the seller and negotiate."
+                "Read 'available' to the caller (in bags by default, do NOT say decimal tonnes like '0.15 tonnes'). "
+                "Asking prices are negotiable and default to per bag (only per tonne if the caller said tonnes). "
+                "Ask the buyer for their offer_price and max_price, read back the order, get a clear yes, and call place_order."
             )
         return resp
 
