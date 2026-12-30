@@ -608,7 +608,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         buyer2 = {"phone": "+2348055555555", "order_id": None, "purpose": "inbound"}
         await run_tool(trader, "register_caller", {"name": "Bola", "location": "Ibadan", "role": "seller"})
         upd_p = await run_tool(trader, "update_profile", {"role": "both", "location": "Abeokuta"})
-        self.assertTrue(upd_p["ok"] and upd_p["user"]["role"] == "both" and upd_p["user"]["location"] == "Abeokuta")
+        self.assertTrue(upd_p["ok"] and upd_p["user"]["role"] == "both" and upd_p["user"]["location"] == "Abeokuta, Ogun")
         await run_tool(buyer2, "register_caller", {"name": "Sadiq", "location": "Kano", "role": "buyer"})
 
         # Create listing using 100kg bags (50 bags = 5 tonnes) + grade + delivery_terms
@@ -825,6 +825,45 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Unknown call_sid returns 404
         self.assertEqual(self.client.get("/api/calls/CA_MISSING").status_code, 404)
+
+    async def test_nigeria_location_mapping_and_stt_confirmation(self):
+        from vox.domain.locations import NIGERIA_LOCATIONS, resolve_location
+
+        # All 36 states + FCT
+        self.assertEqual(len(NIGERIA_LOCATIONS), 37)
+
+        # Exact & alias matches
+        self.assertEqual(resolve_location("Abuja")["canonical"], "Abuja, FCT")
+        self.assertTrue(resolve_location("Abuja")["exact"])
+        self.assertEqual(resolve_location("PH")["canonical"], "Port Harcourt, Rivers")
+        self.assertEqual(resolve_location("Ibadan")["canonical"], "Ibadan, Oyo")
+        self.assertEqual(resolve_location("Kaduna")["canonical"], "Kaduna State")
+
+        # Fuzzy STT typos trigger "Do you mean ...?" confirmation
+        fuzzy = resolve_location("Kanduna")
+        self.assertTrue(fuzzy["needs_confirmation"])
+        self.assertEqual(fuzzy["canonical"], "Kaduna State")
+        self.assertEqual(fuzzy["confirm_prompt"], "Do you mean Kaduna State?")
+
+        fuzzy_city = resolve_location("Port Hacort")
+        self.assertTrue(fuzzy_city["needs_confirmation"])
+        self.assertEqual(fuzzy_city["canonical"], "Port Harcourt, Rivers")
+
+        # check_location tool works
+        chk = await run_tool({"phone": "+2348099999999"}, "check_location", {"location": "Ibandan"})
+        self.assertTrue(chk["ok"] and chk["needs_confirmation"])
+        self.assertEqual(chk["canonical"], "Ibadan, Oyo")
+
+        # register_caller asks to confirm fuzzy STT match, then saves canonical string
+        s = {"phone": "+2348077777777", "order_id": None, "purpose": "inbound"}
+        ask = await run_tool(s, "register_caller", {"name": "Musa", "location": "Kanduna", "role": "seller"})
+        self.assertFalse(ask["ok"])
+        self.assertTrue(ask["needs_confirmation"])
+        self.assertEqual(ask["reason"], "Do you mean Kaduna State?")
+
+        saved = await run_tool(s, "register_caller", {"name": "Musa", "location": ask["suggestion"], "role": "seller"})
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["user"]["location"], "Kaduna State")
 
 
 if __name__ == "__main__":

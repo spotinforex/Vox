@@ -7,6 +7,7 @@ from typing import Any
 
 from vox import config
 from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
+from vox.domain.locations import resolve_location
 from vox.domain.units import to_tonnes
 from vox.services.tasks import spawn_bg
 from vox.services.telephony import send_deal_receipt_sms, trigger_buyer_notification, trigger_farmer_callback
@@ -49,6 +50,18 @@ TOOLS = [
                 "location": {"type": "string"},
                 "role": {"type": "string", "enum": ["seller", "buyer", "both"]},
             },
+        },
+    },
+    {
+        "name": "check_location",
+        "description": (
+            "Verify a spoken Nigerian state, capital, or major city against Vox's location map. "
+            "If speech-to-text misheard it, returns needs_confirmation=true with a 'Do you mean ...?' prompt."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"],
         },
     },
     {
@@ -262,13 +275,29 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
     phone = s["phone"]
     a = a if isinstance(a, dict) else {}
 
+    if name == "check_location":
+        raw_loc = str(a.get("location", "")).strip()
+        if not raw_loc:
+            return {"ok": False, "reason": "location is required"}
+        return {"ok": True, **resolve_location(raw_loc)}
+
     if name == "register_caller":
         cname = str(a.get("name", "")).strip()
         loc = str(a.get("location", "")).strip()
         role = str(a.get("role", "")).strip().lower()
         if not cname or not loc or role not in ("seller", "buyer", "both"):
             return {"ok": False, "reason": "name, location, and role (seller, buyer, or both) are required"}
-        user = config.store.upsert_user(phone, cname, loc, role)
+        loc_match = resolve_location(loc)
+        if loc_match["needs_confirmation"]:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "suggestion": loc_match["canonical"],
+                "suggestions": loc_match["suggestions"],
+                "reason": loc_match["confirm_prompt"],
+            }
+        saved_loc = loc_match["canonical"] if loc_match["exact"] and loc_match["canonical"] else loc
+        user = config.store.upsert_user(phone, cname, saved_loc, role)
         return {"ok": True, "user": {"name": user["name"], "location": user["location"], "role": user["role"]}}
 
     if name == "update_profile":
@@ -277,6 +306,18 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             return {"ok": False, "reason": "caller not registered"}
         cname = str(a["name"]).strip() if a.get("name") else user["name"]
         loc = str(a["location"]).strip() if a.get("location") else user["location"]
+        if a.get("location"):
+            loc_match = resolve_location(loc)
+            if loc_match["needs_confirmation"]:
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "suggestion": loc_match["canonical"],
+                    "suggestions": loc_match["suggestions"],
+                    "reason": loc_match["confirm_prompt"],
+                }
+            if loc_match["exact"] and loc_match["canonical"]:
+                loc = loc_match["canonical"]
         role = str(a["role"]).strip().lower() if a.get("role") else user["role"]
         if role not in ("seller", "buyer", "both"):
             return {"ok": False, "reason": "role must be seller, buyer, or both"}
