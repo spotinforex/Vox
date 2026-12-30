@@ -13,19 +13,32 @@ _CROP_DEFAULTS: dict[str, tuple[bool, int]] = {
     "pepper": (True, 7),
     "peppers": (True, 7),
     "atarodo": (True, 7),
+    "rodo": (True, 7),
     "tatase": (True, 7),
+    "tatashe": (True, 7),
+    "shombo": (True, 7),
     "scotch bonnet": (True, 7),
     "cassava": (True, 3),
     "okra": (True, 4),
+    "okro": (True, 4),
     "spinach": (True, 3),
     "ugwu": (True, 3),
     "efo": (True, 3),
+    "ewedu": (True, 3),
+    "waterleaf": (True, 3),
     "plantain": (True, 7),
     "plantains": (True, 7),
     "banana": (True, 6),
     "bananas": (True, 6),
     "mango": (True, 7),
     "mangoes": (True, 7),
+    "agbalumo": (True, 5),
+    "star apple": (True, 5),
+    "avocado": (True, 7),
+    "pear": (True, 7),
+    "pawpaw": (True, 6),
+    "papaya": (True, 6),
+    "guava": (True, 6),
     "orange": (True, 14),
     "oranges": (True, 14),
     "watermelon": (True, 10),
@@ -37,6 +50,11 @@ _CROP_DEFAULTS: dict[str, tuple[bool, int]] = {
     "garden egg": (True, 7),
     "eggplant": (True, 7),
     "fish": (True, 2),
+    "meat": (True, 2),
+    "chicken": (True, 2),
+    "milk": (True, 2),
+    "egg": (True, 21),
+    "eggs": (True, 21),
     "onion": (True, 30),
     "onions": (True, 30),
     "sweet potato": (True, 21),
@@ -44,16 +62,19 @@ _CROP_DEFAULTS: dict[str, tuple[bool, int]] = {
     "potato": (True, 30),
     "potatoes": (True, 30),
     "ginger": (True, 30),
+    "turmeric": (True, 30),
     "cocoyam": (True, 30),
     "yam": (True, 60),
     "yams": (True, 60),
     # Non-perishable / dry staples
     "rice": (False, 365),
+    "ofada": (False, 365),
     "maize": (False, 180),
     "corn": (False, 180),
     "bean": (False, 180),
     "beans": (False, 180),
     "cowpea": (False, 180),
+    "bambara": (False, 180),
     "sorghum": (False, 180),
     "guinea corn": (False, 180),
     "millet": (False, 180),
@@ -62,7 +83,11 @@ _CROP_DEFAULTS: dict[str, tuple[bool, int]] = {
     "soya bean": (False, 180),
     "groundnut": (False, 180),
     "peanut": (False, 180),
+    "tigernut": (False, 180),
     "sesame": (False, 180),
+    "egusi": (False, 180),
+    "melon": (False, 180),
+    "ogbono": (False, 180),
     "cocoa": (False, 365),
     "cashew": (False, 365),
     "garri": (False, 180),
@@ -71,6 +96,49 @@ _CROP_DEFAULTS: dict[str, tuple[bool, int]] = {
 }
 
 SECONDS_PER_DAY = 86400.0
+
+
+def check_crop_perishability(crop: str) -> dict[str, Any]:
+    """Hybrid lookup: return deterministic status for known crops, or flag unknown for LLM judgment."""
+    crop_l = (crop or "").strip().lower()
+    for key, (perish, days) in _CROP_DEFAULTS.items():
+        if key in crop_l:
+            if perish:
+                return {
+                    "known": True,
+                    "crop": crop,
+                    "is_perishable": True,
+                    "default_shelf_life_days": days,
+                    "should_ask_freshness": True,
+                    "prompt_hint": (
+                        f"'{crop}' is perishable (typical shelf life ~{days} days). "
+                        "Ask if it is freshly harvested and roughly how many days it will stay fresh (or expiry date), "
+                        "then pass is_perishable=true and shelf_life_days to create_listing."
+                    ),
+                }
+            return {
+                "known": True,
+                "crop": crop,
+                "is_perishable": False,
+                "default_shelf_life_days": days,
+                "should_ask_freshness": False,
+                "prompt_hint": (
+                    f"'{crop}' is non-perishable (typical shelf life ~{days} days). "
+                    "Skip asking about freshness unless the seller brings it up."
+                ),
+            }
+    return {
+        "known": False,
+        "crop": crop,
+        "is_perishable": None,
+        "default_shelf_life_days": None,
+        "should_ask_freshness": True,
+        "prompt_hint": (
+            f"'{crop}' is not in Vox's built-in crop list. Decide whether it is perishable. "
+            "If it spoils quickly, ask if it is freshly harvested and how many days it will stay fresh, "
+            "then pass is_perishable and shelf_life_days to create_listing."
+        ),
+    }
 
 
 def infer_perishability(
