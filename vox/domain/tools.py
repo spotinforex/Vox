@@ -7,6 +7,7 @@ from typing import Any
 
 from vox import config
 from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
+from vox.domain.locations import resolve_location
 from vox.domain.units import to_tonnes
 from vox.services.tasks import spawn_bg
 from vox.services.telephony import send_deal_receipt_sms, trigger_buyer_notification, trigger_farmer_callback
@@ -52,41 +53,66 @@ TOOLS = [
         },
     },
     {
+        "name": "check_location",
+        "description": (
+            "Verify a spoken Nigerian state, capital, or major city against Vox's location map. "
+            "If speech-to-text misheard it, returns needs_confirmation=true with a 'Do you mean ...?' prompt."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"],
+        },
+    },
+    {
         "name": "create_listing",
         "description": (
             "List produce for sale ONLY after reading everything back and getting a clear yes. Prices are naira per tonne. "
-            "Pass the RAW quantity the caller stated in quantity_tonnes plus unit (tonnes, kg, bags_100kg, or bags_50kg). "
-            "Do NOT pre-convert bags or kg to tonnes yourself—Vox converts it."
+            "DEFAULT unit is 'bags' — always ask how many bags and the kg per bag (bag_weight_kg, e.g. 50 or 100). "
+            "If the seller explicitly says tonnes, pass unit='tonnes'. Pass the RAW quantity number in quantity; do NOT pre-convert."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "crop": {"type": "string"},
-                "quantity_tonnes": {
+                "quantity": {
                     "type": "number",
                     "description": "Raw quantity number the caller said (e.g. 5 for '5 bags', 2 for '2 tonnes'). Do not pre-convert.",
                 },
-                "unit": {"type": "string", "description": "Unit of the quantity: tonnes, kg, bags_100kg, or bags_50kg"},
+                "unit": {
+                    "type": "string",
+                    "enum": ["bags", "tonnes", "kg", "bags_100kg", "bags_50kg"],
+                    "description": "Defaults to 'bags'. Only use 'tonnes' if the caller explicitly says tonnes.",
+                },
+                "bag_weight_kg": {
+                    "type": "number",
+                    "description": "Weight of each bag in kg (e.g. 50 or 100) when unit is 'bags'.",
+                },
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
                 "grade": {"type": "string", "description": "Optional quality/grade e.g. dry, wet, sorted"},
                 "delivery_terms": {"type": "string", "enum": ["farm_gate", "seller_delivers"]},
             },
-            "required": ["crop", "quantity_tonnes", "asking_price", "min_price"],
+            "required": ["crop", "quantity", "asking_price", "min_price"],
         },
     },
     {
         "name": "update_listing",
         "description": (
             "Update price, quantity, grade, or delivery terms on an existing listing owned by the calling seller, "
-            "ONLY after reading back and getting a clear yes. Pass unit if quantity is in bags or kg (do NOT pre-convert)."
+            "ONLY after reading back and getting a clear yes. DEFAULT unit is 'bags' (pass bag_weight_kg); "
+            "use unit='tonnes' only if the seller says tonnes. Do NOT pre-convert."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "listing_id": {"type": "integer"},
-                "quantity_tonnes": {"type": "number"},
-                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
+                "quantity": {"type": "number"},
+                "unit": {
+                    "type": "string",
+                    "enum": ["bags", "tonnes", "kg", "bags_100kg", "bags_50kg"],
+                },
+                "bag_weight_kg": {"type": "number"},
                 "asking_price": {"type": "number"},
                 "min_price": {"type": "number"},
                 "grade": {"type": "string"},
@@ -108,15 +134,19 @@ TOOLS = [
         "name": "search_listings",
         "description": (
             "Find up to 3 cheapest active listings for a crop that meet the buyer's requested quantity. "
-            "If the buyer quotes bags or kg, pass the RAW quantity in quantity_tonnes plus unit (do NOT pre-convert). "
-            "Never exposes min_price."
+            "DEFAULT unit is 'bags' (pass bag_weight_kg); only use unit='tonnes' if the buyer says tonnes. "
+            "Pass the RAW quantity number in quantity; do NOT pre-convert. Never exposes min_price."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "crop": {"type": "string"},
-                "quantity_tonnes": {"type": "number"},
-                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
+                "quantity": {"type": "number"},
+                "unit": {
+                    "type": "string",
+                    "enum": ["bags", "tonnes", "kg", "bags_100kg", "bags_50kg"],
+                },
+                "bag_weight_kg": {"type": "number"},
             },
             "required": ["crop"],
         },
@@ -126,7 +156,8 @@ TOOLS = [
         "description": (
             "Place a buyer's order and trigger an outbound call to the seller to negotiate. "
             "Call this ONLY after reading back listing, quantity, offer price, and max price and getting a clear yes. "
-            "If the buyer quotes bags or kg, pass the RAW quantity plus unit (do NOT pre-convert). "
+            "DEFAULT unit is 'bags' (pass bag_weight_kg); only use unit='tonnes' if the buyer says tonnes. "
+            "Pass the RAW quantity number in quantity; do NOT pre-convert. "
             "offer_price and max_price may be LOWER than the listing's asking_price—do not reject low offers yourself; "
             "let this tool check whether a deal is possible."
         ),
@@ -134,12 +165,16 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "listing_id": {"type": "integer"},
-                "quantity_tonnes": {"type": "number"},
-                "unit": {"type": "string", "description": "Optional: tonnes, kg, bags_100kg, or bags_50kg"},
+                "quantity": {"type": "number"},
+                "unit": {
+                    "type": "string",
+                    "enum": ["bags", "tonnes", "kg", "bags_100kg", "bags_50kg"],
+                },
+                "bag_weight_kg": {"type": "number"},
                 "offer_price": {"type": "number"},
                 "max_price": {"type": "number"},
             },
-            "required": ["listing_id", "quantity_tonnes", "offer_price", "max_price"],
+            "required": ["listing_id", "quantity", "offer_price", "max_price"],
         },
     },
     {
@@ -240,13 +275,29 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
     phone = s["phone"]
     a = a if isinstance(a, dict) else {}
 
+    if name == "check_location":
+        raw_loc = str(a.get("location", "")).strip()
+        if not raw_loc:
+            return {"ok": False, "reason": "location is required"}
+        return {"ok": True, **resolve_location(raw_loc)}
+
     if name == "register_caller":
         cname = str(a.get("name", "")).strip()
         loc = str(a.get("location", "")).strip()
         role = str(a.get("role", "")).strip().lower()
         if not cname or not loc or role not in ("seller", "buyer", "both"):
             return {"ok": False, "reason": "name, location, and role (seller, buyer, or both) are required"}
-        user = config.store.upsert_user(phone, cname, loc, role)
+        loc_match = resolve_location(loc)
+        if loc_match["needs_confirmation"]:
+            return {
+                "ok": False,
+                "needs_confirmation": True,
+                "suggestion": loc_match["canonical"],
+                "suggestions": loc_match["suggestions"],
+                "reason": loc_match["confirm_prompt"],
+            }
+        saved_loc = loc_match["canonical"] if loc_match["exact"] and loc_match["canonical"] else loc
+        user = config.store.upsert_user(phone, cname, saved_loc, role)
         return {"ok": True, "user": {"name": user["name"], "location": user["location"], "role": user["role"]}}
 
     if name == "update_profile":
@@ -255,6 +306,18 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             return {"ok": False, "reason": "caller not registered"}
         cname = str(a["name"]).strip() if a.get("name") else user["name"]
         loc = str(a["location"]).strip() if a.get("location") else user["location"]
+        if a.get("location"):
+            loc_match = resolve_location(loc)
+            if loc_match["needs_confirmation"]:
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "suggestion": loc_match["canonical"],
+                    "suggestions": loc_match["suggestions"],
+                    "reason": loc_match["confirm_prompt"],
+                }
+            if loc_match["exact"] and loc_match["canonical"]:
+                loc = loc_match["canonical"]
         role = str(a["role"]).strip().lower() if a.get("role") else user["role"]
         if role not in ("seller", "buyer", "both"):
             return {"ok": False, "reason": "role must be seller, buyer, or both"}
@@ -266,14 +329,14 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not user:
             return {"ok": False, "reason": "caller not registered"}
         crop = str(a.get("crop", "")).strip()
-        raw_qty = _pos_float(a.get("quantity_tonnes"))
+        raw_qty = _pos_float(a.get("quantity") if a.get("quantity") is not None else a.get("quantity_tonnes"))
         ask = _pos_float(a.get("asking_price"))
         min_p = _pos_float(a.get("min_price"))
         if not crop or raw_qty is None or ask is None or min_p is None:
-            return {"ok": False, "reason": "crop, positive quantity_tonnes, asking_price, and min_price are required"}
+            return {"ok": False, "reason": "crop, positive quantity, asking_price, and min_price are required"}
         try:
-            qty, norm_unit = to_tonnes(raw_qty, a.get("unit"))
-        except ValueError as err:
+            qty, norm_unit = to_tonnes(raw_qty, a.get("unit"), a.get("bag_weight_kg"))
+        except (TypeError, ValueError) as err:
             return {"ok": False, "reason": str(err)}
         if min_p > ask:
             return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
@@ -308,17 +371,18 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         qty = listing["quantity_tonnes"]
         ask = listing["asking_price"]
         min_p = listing["min_price"]
-        if a.get("quantity_tonnes") is not None:
+        raw_upd_qty = a.get("quantity") if a.get("quantity") is not None else a.get("quantity_tonnes")
+        if raw_upd_qty is not None:
             try:
-                q_val = float(a["quantity_tonnes"])
+                q_val = float(raw_upd_qty)
             except (TypeError, ValueError):
-                return {"ok": False, "reason": "quantity_tonnes must be a number"}
+                return {"ok": False, "reason": "quantity must be a number"}
             if q_val < 0:
-                return {"ok": False, "reason": "quantity_tonnes cannot be negative"}
-            if q_val > 0 and a.get("unit"):
+                return {"ok": False, "reason": "quantity cannot be negative"}
+            if q_val > 0:
                 try:
-                    q_val, _ = to_tonnes(q_val, a.get("unit"))
-                except ValueError as err:
+                    q_val, _ = to_tonnes(q_val, a.get("unit"), a.get("bag_weight_kg"))
+                except (TypeError, ValueError) as err:
                     return {"ok": False, "reason": str(err)}
             qty = q_val
         if a.get("asking_price") is not None:
@@ -371,12 +435,13 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not crop:
             return {"ok": False, "reason": "crop is required"}
         req_qty = None
-        if a.get("quantity_tonnes") is not None:
-            raw_req = _pos_float(a.get("quantity_tonnes"))
+        raw_req_in = a.get("quantity") if a.get("quantity") is not None else a.get("quantity_tonnes")
+        if raw_req_in is not None:
+            raw_req = _pos_float(raw_req_in)
             if raw_req is not None:
                 try:
-                    req_qty, _ = to_tonnes(raw_req, a.get("unit"))
-                except ValueError as err:
+                    req_qty, _ = to_tonnes(raw_req, a.get("unit"), a.get("bag_weight_kg"))
+                except (TypeError, ValueError) as err:
                     return {"ok": False, "reason": str(err)}
         hits, total_crop_hits = config.store.search_listings(crop, req_qty, limit=3)
         resp: dict[str, Any] = {
@@ -417,14 +482,14 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             return {"ok": False, "reason": "listing not available"}
         if not _check_order_rate_limit(phone):
             return {"ok": False, "reason": "too many orders placed in the past hour; please try again later"}
-        raw_qty = _pos_float(a.get("quantity_tonnes"))
+        raw_qty = _pos_float(a.get("quantity") if a.get("quantity") is not None else a.get("quantity_tonnes"))
         offer = _pos_float(a.get("offer_price"))
         max_price = _pos_float(a.get("max_price"))
         if raw_qty is None or offer is None or max_price is None:
-            return {"ok": False, "reason": "quantity_tonnes, offer_price, and max_price must be positive numbers"}
+            return {"ok": False, "reason": "quantity, offer_price, and max_price must be positive numbers"}
         try:
-            qty, _ = to_tonnes(raw_qty, a.get("unit"))
-        except ValueError as err:
+            qty, _ = to_tonnes(raw_qty, a.get("unit"), a.get("bag_weight_kg"))
+        except (TypeError, ValueError) as err:
             return {"ok": False, "reason": str(err)}
         available = max(0.0, float(listing["quantity_tonnes"]) - float(listing.get("reserved_tonnes") or 0))
         if qty > available:
