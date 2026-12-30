@@ -8,6 +8,12 @@ from typing import Any
 from vox import config
 from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
 from vox.domain.locations import resolve_location
+from vox.domain.perishability import (
+    check_pickup_against_shelf_life,
+    compute_expires_at,
+    days_remaining,
+    infer_perishability,
+)
 from vox.domain.units import to_tonnes
 from vox.services.tasks import spawn_bg
 from vox.services.telephony import (
@@ -98,6 +104,14 @@ TOOLS = [
                 "min_price": {"type": "number"},
                 "grade": {"type": "string", "description": "Optional quality/grade e.g. dry, wet, sorted"},
                 "delivery_terms": {"type": "string", "enum": ["farm_gate", "seller_delivers"]},
+                "is_perishable": {
+                    "type": "boolean",
+                    "description": "Optional: whether produce spoils quickly. Auto-inferred from crop if omitted.",
+                },
+                "shelf_life_days": {
+                    "type": "integer",
+                    "description": "Optional: how many days the produce stays fresh.",
+                },
             },
             "required": ["crop", "quantity", "asking_price", "min_price"],
         },
@@ -123,6 +137,8 @@ TOOLS = [
                 "min_price": {"type": "number"},
                 "grade": {"type": "string"},
                 "delivery_terms": {"type": "string", "enum": ["farm_gate", "seller_delivers"]},
+                "is_perishable": {"type": "boolean"},
+                "shelf_life_days": {"type": "integer"},
             },
             "required": ["listing_id"],
         },
@@ -352,6 +368,15 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
         grade = str(a["grade"]).strip() if a.get("grade") else None
         delivery_terms = str(a["delivery_terms"]).strip().lower() if a.get("delivery_terms") else None
+        try:
+            is_perishable, shelf_life_days = infer_perishability(
+                crop,
+                is_perishable=a.get("is_perishable"),
+                shelf_life_days=a.get("shelf_life_days"),
+            )
+        except (TypeError, ValueError) as err:
+            return {"ok": False, "reason": str(err)}
+        expires_at = compute_expires_at(time.time(), shelf_life_days)
         listing = config.store.create_listing(
             phone,
             crop,
@@ -361,8 +386,18 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             min_p,
             grade=grade,
             delivery_terms=delivery_terms,
+            is_perishable=is_perishable,
+            shelf_life_days=shelf_life_days,
+            expires_at=expires_at,
         )
-        return {"ok": True, "listing_id": listing["id"], "quantity_tonnes": qty, "converted_from_unit": norm_unit}
+        return {
+            "ok": True,
+            "listing_id": listing["id"],
+            "quantity_tonnes": qty,
+            "converted_from_unit": norm_unit,
+            "is_perishable": is_perishable,
+            "shelf_life_days": shelf_life_days,
+        }
 
     if name == "update_listing":
         user = config.store.get_user(phone)
@@ -408,6 +443,19 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if min_p > ask:
             return {"ok": False, "reason": "minimum price cannot be higher than asking price"}
 
+        upd_perish = a.get("is_perishable")
+        upd_shelf = a.get("shelf_life_days")
+        upd_exp = None
+        if upd_perish is not None or upd_shelf is not None:
+            try:
+                upd_perish, upd_shelf = infer_perishability(
+                    listing["crop"],
+                    is_perishable=bool(listing.get("is_perishable")) if upd_perish is None else bool(upd_perish),
+                    shelf_life_days=listing.get("shelf_life_days") if upd_shelf is None else upd_shelf,
+                )
+            except (TypeError, ValueError) as err:
+                return {"ok": False, "reason": str(err)}
+            upd_exp = compute_expires_at(listing.get("created_at") or time.time(), upd_shelf)
         updated = config.store.update_listing(
             lid,
             quantity_tonnes=qty,
@@ -415,6 +463,9 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             min_price=min_p,
             grade=str(a["grade"]).strip() if a.get("grade") else None,
             delivery_terms=str(a["delivery_terms"]).strip().lower() if a.get("delivery_terms") else None,
+            is_perishable=upd_perish,
+            shelf_life_days=upd_shelf,
+            expires_at=upd_exp,
         )
         return {
             "ok": True,
@@ -424,6 +475,8 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             "asking_price": updated["asking_price"],
             "grade": updated.get("grade"),
             "delivery_terms": updated.get("delivery_terms"),
+            "is_perishable": bool(updated.get("is_perishable")),
+            "shelf_life_days": updated.get("shelf_life_days"),
             "status": updated["status"],
         }
 
@@ -492,6 +545,9 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
                     "asking_price": l["asking_price"],
                     "grade": l.get("grade"),
                     "delivery_terms": l.get("delivery_terms"),
+                    "is_perishable": bool(l.get("is_perishable")),
+                    "shelf_life_days": l.get("shelf_life_days"),
+                    "days_left": days_remaining(l.get("expires_at")) if l.get("is_perishable") else None,
                 }
             )
         resp: dict[str, Any] = {
@@ -759,6 +815,10 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
             pickup_location=a.get("pickup_location"),
             payment_method=a.get("payment_method"),
         )
+        listing = config.store.get_listing(order["listing_id"])
+        freshness_warning = check_pickup_against_shelf_life(listing, result.get("pickup_date"))
+        if freshness_warning:
+            result["freshness_warning"] = freshness_warning
         action = result.get("action")
         if action == "call_buyer":
             trigger_buyer_notification(oid, purpose="buyer_logistics")

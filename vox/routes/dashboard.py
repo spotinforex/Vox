@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
 
 from vox import config
+from vox.domain.perishability import days_remaining
 from vox.logging_utils import mask
 
 router = APIRouter()
@@ -15,6 +16,10 @@ router = APIRouter()
 def _serialize_listing(l: dict) -> dict:
     qty = float(l["quantity_tonnes"])
     reserved = float(l.get("reserved_tonnes") or 0.0)
+    perishable = bool(l.get("is_perishable"))
+    left = days_remaining(l.get("expires_at"))
+    expired = bool(perishable and left is not None and left <= 0)
+    expiring_soon = bool(perishable and left is not None and 0 < left <= 3)
     return {
         "id": l["id"],
         "crop": l["crop"],
@@ -28,6 +33,12 @@ def _serialize_listing(l: dict) -> dict:
         "min_price": l["min_price"],
         "grade": l.get("grade"),
         "delivery_terms": l.get("delivery_terms"),
+        "is_perishable": perishable,
+        "shelf_life_days": l.get("shelf_life_days"),
+        "expires_at": l.get("expires_at"),
+        "days_left": left,
+        "expiring_soon": expiring_soon,
+        "expired": expired,
         "status": l["status"],
         "updated_at": l["updated_at"],
     }

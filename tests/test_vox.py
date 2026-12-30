@@ -883,6 +883,60 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved["ok"])
         self.assertEqual(saved["user"]["location"], "Kaduna State")
 
+    async def test_perishability_shelf_life_expiry_and_pickup_warning(self):
+        import time as _time
+        from vox.domain.perishability import infer_perishability
+
+        self.assertEqual(infer_perishability("Tomatoes"), (True, 5))
+        self.assertEqual(infer_perishability("Dry Rice"), (False, 365))
+        self.assertEqual(infer_perishability("Custom Leaf", shelf_life_days=3), (True, 3))
+
+        seller, buyer, _ = await self._seed_market()
+        # Perishable tomato listing auto-inferred as 5 days
+        t_res = await run_tool(
+            seller,
+            "create_listing",
+            {"crop": "Tomatoes", "quantity": 10, "unit": "bags", "bag_weight_kg": 50, "asking_price": 25000, "min_price": 20000},
+        )
+        self.assertTrue(t_res["ok"] and t_res["is_perishable"] is True and t_res["shelf_life_days"] == 5)
+        tid = t_res["listing_id"]
+
+        # Search exposes is_perishable, shelf_life_days, and days_left
+        hits = await run_tool(buyer, "search_listings", {"crop": "tomatoes", "quantity": 5, "unit": "bags", "bag_weight_kg": 50})
+        self.assertEqual(len(hits["results"]), 1)
+        self.assertTrue(hits["results"][0]["is_perishable"])
+        self.assertEqual(hits["results"][0]["shelf_life_days"], 5)
+        self.assertIsNotNone(hits["results"][0]["days_left"])
+
+        # Place order & accept -> propose pickup "in 10 days" -> freshness_warning returned
+        oid = (
+            await run_tool(
+                buyer,
+                "place_order",
+                {"listing_id": tid, "quantity": 5, "unit": "bags", "bag_weight_kg": 50, "offer_price": 22000, "max_price": 24000},
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+        f_s = {"phone": seller["phone"], "order_id": oid, "purpose": "farmer_offer"}
+        self.assertEqual((await run_tool(f_s, "farmer_price", {"price": 22000}))["action"], "accept")
+        await asyncio.sleep(0.05)
+        lg = await run_tool(
+            f_s,
+            "set_order_logistics",
+            {"order_id": oid, "pickup_date": "in 10 days", "pickup_time": "9am", "payment_method": "bank_transfer"},
+        )
+        await asyncio.sleep(0.05)
+        self.assertIn("freshness_warning", lg)
+        self.assertIn("exceeds", lg["freshness_warning"])
+
+        # Expired listing is hidden from buyer search and flagged on dashboard
+        config.store.update_listing(tid, expires_at=_time.time() - 3600)
+        exp_hits = await run_tool(buyer, "search_listings", {"crop": "tomatoes", "quantity": 1, "unit": "bags", "bag_weight_kg": 50})
+        self.assertEqual(exp_hits["results"], [])
+        dash = self.client.get("/api/dashboard").json()
+        t_row = next(l for l in dash["listings"] if l["id"] == tid)
+        self.assertTrue(t_row["expired"])
+
 
 if __name__ == "__main__":
     unittest.main()

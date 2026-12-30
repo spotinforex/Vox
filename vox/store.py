@@ -43,6 +43,9 @@ class Store:
                     min_price REAL NOT NULL,
                     grade TEXT,
                     delivery_terms TEXT,
+                    is_perishable INTEGER NOT NULL DEFAULT 0,
+                    shelf_life_days INTEGER,
+                    expires_at REAL,
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -126,6 +129,9 @@ class Store:
                 "reserved_tonnes": "REAL NOT NULL DEFAULT 0",
                 "grade": "TEXT",
                 "delivery_terms": "TEXT",
+                "is_perishable": "INTEGER NOT NULL DEFAULT 0",
+                "shelf_life_days": "INTEGER",
+                "expires_at": "REAL",
             }.items():
                 if col not in listing_cols:
                     self._conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {ddl}")
@@ -174,6 +180,9 @@ class Store:
         *,
         grade: str | None = None,
         delivery_terms: str | None = None,
+        is_perishable: bool = False,
+        shelf_life_days: int | None = None,
+        expires_at: float | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         status = "active" if quantity_tonnes > 0 else "sold_out"
@@ -181,8 +190,9 @@ class Store:
             cur = self._conn.execute(
                 """
                 INSERT INTO listings
-                    (phone, crop, location, quantity_tonnes, reserved_tonnes, asking_price, min_price, grade, delivery_terms, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    (phone, crop, location, quantity_tonnes, reserved_tonnes, asking_price, min_price,
+                     grade, delivery_terms, is_perishable, shelf_life_days, expires_at, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     phone,
@@ -193,6 +203,9 @@ class Store:
                     min_price,
                     grade.strip() if grade else None,
                     delivery_terms.strip() if delivery_terms else None,
+                    1 if is_perishable else 0,
+                    shelf_life_days,
+                    expires_at,
                     status,
                     now,
                     now,
@@ -224,6 +237,9 @@ class Store:
         min_price: float | None = None,
         grade: str | None = None,
         delivery_terms: str | None = None,
+        is_perishable: bool | None = None,
+        shelf_life_days: int | None = None,
+        expires_at: float | None = None,
         status: str | None = None,
     ) -> dict[str, Any] | None:
         current = self.get_listing(listing_id)
@@ -235,6 +251,9 @@ class Store:
         new_min = current["min_price"] if min_price is None else min_price
         new_grade = current.get("grade") if grade is None else grade
         new_dt = current.get("delivery_terms") if delivery_terms is None else delivery_terms
+        new_perish = current.get("is_perishable", 0) if is_perishable is None else (1 if is_perishable else 0)
+        new_shelf = current.get("shelf_life_days") if shelf_life_days is None else shelf_life_days
+        new_exp = current.get("expires_at") if expires_at is None else expires_at
         if status is None:
             new_status = "sold_out" if new_qty <= 0 else current.get("status", "active")
             if new_status == "sold_out" and new_qty > 0:
@@ -247,10 +266,11 @@ class Store:
                 """
                 UPDATE listings
                 SET quantity_tonnes = ?, reserved_tonnes = ?, asking_price = ?, min_price = ?,
-                    grade = ?, delivery_terms = ?, status = ?, updated_at = ?
+                    grade = ?, delivery_terms = ?, is_perishable = ?, shelf_life_days = ?, expires_at = ?,
+                    status = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_qty, new_res, new_ask, new_min, new_grade, new_dt, new_status, now, listing_id),
+                (new_qty, new_res, new_ask, new_min, new_grade, new_dt, new_perish, new_shelf, new_exp, new_status, now, listing_id),
             )
         return self.get_listing(listing_id)
 
@@ -300,6 +320,7 @@ class Store:
         self, crop: str, quantity_tonnes: float | None = None, limit: int = 3
     ) -> tuple[list[dict[str, Any]], int]:
         needle = f"%{crop.strip().lower()}%"
+        now = time.time()
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -308,10 +329,11 @@ class Store:
                 LEFT JOIN users u ON u.phone = l.phone
                 WHERE l.status = 'active'
                   AND (l.quantity_tonnes - COALESCE(l.reserved_tonnes, 0)) > 0
+                  AND (l.expires_at IS NULL OR l.expires_at > ?)
                   AND LOWER(l.crop) LIKE ?
                 ORDER BY l.asking_price ASC, l.id ASC
                 """,
-                (needle,),
+                (now, needle),
             ).fetchall()
         all_crop_hits = [dict(r) for r in rows]
         if quantity_tonnes is not None and quantity_tonnes > 0:

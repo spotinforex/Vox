@@ -272,8 +272,8 @@
 
     .b-confirmed, .b-active, .b-delivered { background: var(--accent-soft); color: var(--accent); }
     .b-calling, .b-calling_farmer, .b-awaiting_buyer, .b-negotiating, .b-pending, .b-queued { background: var(--info-soft); color: var(--info); }
-    .b-sms_sent, .b-sms_sending { background: var(--warn-soft); color: var(--warn); }
-    .b-escalated, .b-callback_failed, .b-sms_failed { background: var(--danger-soft); color: var(--danger); }
+    .b-sms_sent, .b-sms_sending, .b-expiring_soon { background: var(--warn-soft); color: var(--warn); }
+    .b-escalated, .b-callback_failed, .b-sms_failed, .b-expired { background: var(--danger-soft); color: var(--danger); }
     .b-sold_out, .b-none, .b-cancelled { background: var(--neutral-soft); color: var(--muted); }
 
     .esc-list {
@@ -667,6 +667,13 @@
                   <td>
                     <div class="strong mono">#${esc(l.id)} · ${esc(l.crop)}</div>
                     <div class="muted">${esc(l.location)}${l.grade ? ` · ${esc(l.grade)}` : ""}${l.delivery_terms ? ` · ${esc(labelStatus(l.delivery_terms))}` : ""}</div>
+                    ${l.expired
+                      ? `<span class="badge b-expired">expired</span>`
+                      : l.expiring_soon
+                        ? `<span class="badge b-expiring_soon">perishable · ${esc(l.days_left)}d left</span>`
+                        : l.is_perishable && l.days_left != null
+                          ? `<div class="muted">Perishable · ${esc(l.days_left)}d left</div>`
+                          : ""}
                   </td>
                   <td>
                     <div>${esc(l.farmer_name)}</div>
