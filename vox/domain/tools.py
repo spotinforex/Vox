@@ -9,6 +9,7 @@ from vox import config
 from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
 from vox.domain.locations import resolve_location
 from vox.domain.perishability import (
+    check_crop_perishability,
     check_pickup_against_shelf_life,
     compute_expires_at,
     days_remaining,
@@ -73,6 +74,19 @@ TOOLS = [
             "type": "object",
             "properties": {"location": {"type": "string"}},
             "required": ["location"],
+        },
+    },
+    {
+        "name": "check_crop_perishability",
+        "description": (
+            "Check whether a crop is in Vox's perishability list before saving a seller listing. "
+            "Returns known=true with should_ask_freshness and a prompt_hint for known crops, "
+            "or known=false so you can judge whether the crop is perishable yourself."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"crop": {"type": "string"}},
+            "required": ["crop"],
         },
     },
     {
@@ -306,6 +320,12 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if not raw_loc:
             return {"ok": False, "reason": "location is required"}
         return {"ok": True, **resolve_location(raw_loc)}
+
+    if name == "check_crop_perishability":
+        crop = str(a.get("crop", "")).strip()
+        if not crop:
+            return {"ok": False, "reason": "crop is required"}
+        return {"ok": True, **check_crop_perishability(crop)}
 
     if name == "register_caller":
         cname = str(a.get("name", "")).strip()

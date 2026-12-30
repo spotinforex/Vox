@@ -885,11 +885,21 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_perishability_shelf_life_expiry_and_pickup_warning(self):
         import time as _time
-        from vox.domain.perishability import infer_perishability
+        from vox.domain.perishability import check_crop_perishability, infer_perishability
 
         self.assertEqual(infer_perishability("Tomatoes"), (True, 5))
         self.assertEqual(infer_perishability("Dry Rice"), (False, 365))
         self.assertEqual(infer_perishability("Custom Leaf", shelf_life_days=3), (True, 3))
+
+        # Hybrid tool: known perishable -> ask, known dry -> skip, unknown -> LLM classifies
+        p_okro = await run_tool({"phone": "+2348011111111"}, "check_crop_perishability", {"crop": "okro"})
+        self.assertTrue(p_okro["ok"] and p_okro["known"] and p_okro["is_perishable"] and p_okro["should_ask_freshness"])
+        p_garri = check_crop_perishability("garri")
+        self.assertTrue(p_garri["known"] and not p_garri["is_perishable"] and not p_garri["should_ask_freshness"])
+        p_unk = check_crop_perishability("rare jungle berry")
+        self.assertFalse(p_unk["known"])
+        self.assertIsNone(p_unk["is_perishable"])
+        self.assertTrue(p_unk["should_ask_freshness"])
 
         seller, buyer, _ = await self._seed_market()
         # Perishable tomato listing auto-inferred as 5 days
