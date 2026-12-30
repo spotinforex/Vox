@@ -106,7 +106,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await run_tool(
                 seller,
                 "create_listing",
-                {"crop": "Maize", "quantity_tonnes": 20, "asking_price": 500000, "min_price": 400000},
+                {"crop": "Maize", "quantity": 20, "unit": "tonnes", "asking_price": 500000, "min_price": 400000},
             )
         )["listing_id"]
         return seller, buyer, lid
@@ -121,27 +121,27 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Listing validation & ownership
         bad_min = await run_tool(
-            seller, "create_listing", {"crop": "Rice", "quantity_tonnes": 5, "asking_price": 300000, "min_price": 350000}
+            seller, "create_listing", {"crop": "Rice", "quantity": 5, "unit": "tonnes", "asking_price": 300000, "min_price": 350000}
         )
         self.assertFalse(bad_min["ok"])
         unauth_upd = await run_tool(buyer, "update_listing", {"listing_id": lid, "asking_price": 100000})
         self.assertFalse(unauth_upd["ok"])
-        upd = await run_tool(seller, "update_listing", {"listing_id": lid, "asking_price": 490000, "quantity_tonnes": 12})
+        upd = await run_tool(seller, "update_listing", {"listing_id": lid, "asking_price": 490000, "quantity": 12, "unit": "tonnes"})
         self.assertTrue(upd["ok"])
 
         # Search filters by crop + qty and never reveals min_price or phone
-        hits = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity_tonnes": 5})
+        hits = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity": 5, "unit": "tonnes"})
         self.assertEqual(len(hits["results"]), 1)
         self.assertNotIn("min_price", hits["results"][0])
         self.assertNotIn("phone", hits["results"][0])
         self.assertIn("negotiable", hits["note"].lower())
 
-        too_big = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity_tonnes": 50})
+        too_big = await run_tool(buyer, "search_listings", {"crop": "maize", "quantity": 50, "unit": "tonnes"})
         self.assertEqual(too_big["results"], [])
 
         # Low offer rejected without leaking min_price
         low = await run_tool(
-            buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 350000, "max_price": 390000}
+            buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 350000, "max_price": 390000}
         )
         self.assertFalse(low["ok"])
         self.assertIn("no deal is possible", low["reason"])
@@ -155,7 +155,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         seller, buyer, lid = await self._seed_market()
         ord1 = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 400000, "max_price": 430000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 400000, "max_price": 430000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -196,7 +196,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # 3x no-answer -> NGN SMS -> /sms-status undelivered surfaces in escalation queue
         ord2 = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 400000, "max_price": 450000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 2, "unit": "tonnes", "offer_price": 400000, "max_price": 450000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -234,7 +234,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await run_tool(stranger, "register_caller", {"name": "Tunde", "location": "Kano", "role": "buyer"})
         oid = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 400000, "max_price": 450000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 400000, "max_price": 450000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -291,7 +291,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         seller, buyer, lid = await self._seed_market()
         oid = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 450000, "max_price": 450000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 450000, "max_price": 450000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -520,7 +520,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         seller, buyer, lid = await self._seed_market()
         oid = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 420000, "max_price": 460000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 420000, "max_price": 460000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -595,6 +595,12 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(to_tonnes(20, "bags_100kg")[0], 2.0)
         self.assertEqual(to_tonnes(40, "bags_50kg")[0], 2.0)
         self.assertEqual(to_tonnes(500, "kg")[0], 0.5)
+        # Default unit is bags (100 kg if bag_weight_kg omitted)
+        self.assertEqual(to_tonnes(10), (1.0, "bags_100kg"))
+        self.assertEqual(to_tonnes(10, "bags", 50), (0.5, "bags_50kg"))
+        self.assertEqual(to_tonnes(2, "tonnes"), (2.0, "tonnes"))
+        with self.assertRaises(ValueError):
+            to_tonnes(10, "bags", -5)
         with self.assertRaises(ValueError):
             to_tonnes(5, "buckets")
 
@@ -634,13 +640,13 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Place order for 4 tonnes -> reserves 4t, leaving only 1t available
         o1 = await run_tool(
-            buyer2, "place_order", {"listing_id": lid, "quantity_tonnes": 4, "offer_price": 550000, "max_price": 580000}
+            buyer2, "place_order", {"listing_id": lid, "quantity": 4, "unit": "tonnes", "offer_price": 550000, "max_price": 580000}
         )
         await asyncio.sleep(0.05)
         self.assertTrue(o1["ok"] and o1["reserved_tonnes"] == 4.0)
         # Double-sell blocked because only 1t is unreserved
         blocked = await run_tool(
-            trader, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 550000, "max_price": 580000}
+            trader, "place_order", {"listing_id": lid, "quantity": 2, "unit": "tonnes", "offer_price": 550000, "max_price": 580000}
         )
         self.assertFalse(blocked["ok"])
         self.assertIn("only 1 tonnes available", blocked["reason"])
@@ -656,7 +662,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         # Deal confirmation receipt SMS sent to both buyer and seller
         o2 = await run_tool(
-            buyer2, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 550000, "max_price": 580000}
+            buyer2, "place_order", {"listing_id": lid, "quantity": 2, "unit": "tonnes", "offer_price": 550000, "max_price": 580000}
         )
         await asyncio.sleep(0.05)
         f_s = {"phone": trader["phone"], "order_id": o2["order_id"], "purpose": "farmer_offer"}
@@ -683,12 +689,12 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         try:
             l2 = (
                 await run_tool(
-                    trader, "create_listing", {"crop": "Yam", "quantity_tonnes": 10, "asking_price": 400000, "min_price": 300000}
+                    trader, "create_listing", {"crop": "Yam", "quantity": 10, "unit": "tonnes", "asking_price": 400000, "min_price": 300000}
                 )
             )["listing_id"]
             # buyer2 already placed 2 orders this hour (o1 and o2)
             rate_hit = await run_tool(
-                buyer2, "place_order", {"listing_id": l2, "quantity_tonnes": 1, "offer_price": 350000, "max_price": 380000}
+                buyer2, "place_order", {"listing_id": l2, "quantity": 1, "unit": "tonnes", "offer_price": 350000, "max_price": 380000}
             )
             self.assertFalse(rate_hit["ok"])
             self.assertIn("too many orders", rate_hit["reason"])
@@ -702,7 +708,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         seller, buyer, lid = await self._seed_market()
         oid = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 5, "offer_price": 450000, "max_price": 450000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 5, "unit": "tonnes", "offer_price": 450000, "max_price": 450000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
@@ -778,7 +784,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         seller, buyer, lid = await self._seed_market()
         oid = (
             await run_tool(
-                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 450000, "max_price": 450000}
+                buyer, "place_order", {"listing_id": lid, "quantity": 2, "unit": "tonnes", "offer_price": 450000, "max_price": 450000}
             )
         )["order_id"]
         await asyncio.sleep(0.05)
