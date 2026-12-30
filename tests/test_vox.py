@@ -211,7 +211,8 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.status_code, 200)
             await asyncio.sleep(0.05)
         self.assertEqual(len(self.sms), 1)
-        self.assertIn("NGN 465,000/t", self.sms[0]["body"])
+        self.assertIn("NGN 465,000/bag", self.sms[0]["body"])
+        self.assertIn("20 bags", self.sms[0]["body"])
         self.assertIn(f"/sms-status?order_id={ord2}", self.sms[0]["status_callback"])
 
         self.assertEqual(
@@ -318,6 +319,18 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(l1["round"], 1)
         self.assertIn("purpose=buyer_logistics", self.calls[-1]["url"])
         self.assertIn("Friday 10am", build_greeting(b_sess))
+
+        # Inbound callback during delivery haggle remembers full delivery context
+        b_in_del = {"phone": buyer["phone"], "order_id": None, "purpose": "inbound"}
+        del_greeting = build_greeting(b_in_del)
+        self.assertIn("delivery negotiation", del_greeting.lower())
+        self.assertIn("Friday 10am", del_greeting)
+        self.assertIn("Kaduna", del_greeting)
+        self.assertIn("bank transfer", del_greeting)
+        del_ctx = call_context(b_in_del)
+        self.assertIn('"next_tool": "set_order_logistics"', del_ctx)
+        self.assertIn('"pickup_location": "Kaduna"', del_ctx)
+        self.assertIn('"logistics_round": 1', del_ctx)
 
         # Duplicate guard while awaiting buyer
         n_calls = len(self.calls)
@@ -651,10 +664,15 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(blocked["ok"])
         self.assertIn("only 1 tonnes available", blocked["reason"])
 
-        # Cancelling order releases reserved 4t back to listing
+        # Cancelling order releases reserved 4t back to listing and sends SMS to seller
         c_ord = await run_tool(buyer2, "cancel_order", {"order_id": o1["order_id"]})
-        self.assertTrue(c_ord["ok"] and c_ord["status"] == "cancelled")
+        await asyncio.sleep(0.05)
+        self.assertTrue(c_ord["ok"] and c_ord["status"] == "cancelled" and c_ord["notified"] == "seller")
         self.assertEqual(config.store.get_listing(lid)["reserved_tonnes"], 0.0)
+        cancel_sms = [m for m in self.sms if "CANCELLED by the buyer" in m["body"]]
+        self.assertEqual(len(cancel_sms), 1)
+        self.assertEqual(cancel_sms[0]["to"], trader["phone"])
+        self.assertIn("40 bags", cancel_sms[0]["body"])
 
         # Status lookup returns listings and orders
         st = await run_tool(trader, "get_my_status", {})

@@ -192,10 +192,12 @@ def build_greeting(s: dict) -> str:
                 )
             if ao.get("logistics_status") in ("awaiting_farmer", "awaiting_buyer"):
                 when = " ".join(p for p in (ao.get("pickup_date") or "", ao.get("pickup_time") or "") if p) or "TBD"
+                loc = ao.get("pickup_location") or "the agreed location"
                 pay = (ao.get("payment_method") or "TBD").replace("_", " ")
                 return (
-                    f"Welcome back, {user['name']}! You have a pending delivery confirmation for {qty_txt} tonnes of {ao['crop']}: "
-                    f"{when}, payment by {pay}. Would you like to continue that order, or buy or sell something new?"
+                    f"Welcome back, {user['name']}! You have a pending delivery negotiation for {ao['crop']}: "
+                    f"{when} at {loc}, payment by {pay} (round {ao.get('logistics_rounds') or 1} of 3). "
+                    "Would you like to continue that delivery confirmation, or buy or sell something new?"
                 )
             if role_on_order == "buyer" and last_fp is not None:
                 where = f"The seller came back at {fmt_naira(last_fp)} per bag."
@@ -345,27 +347,45 @@ def call_context(s: dict) -> str:
         active = config.store.get_active_orders_for_phone(s["phone"], limit=3)
         active_block = ""
         if active:
-            active_summary = [
-                {
-                    "order_id": ao["id"],
-                    "crop": ao["crop"],
-                    "quantity_tonnes": ao["quantity_tonnes"],
-                    "status": ao["status"],
-                    "missed_call": ao["status"] == "callback_failed",
-                    "round": ao["rounds"],
-                    "current_offer": ao["offer"],
-                    "last_farmer_price": _last_farmer_price(ao),
-                    "logistics_status": ao.get("logistics_status"),
-                    "their_role": ao.get("my_role"),
-                    "waiting_on": "buyer" if ao["status"] == "awaiting_buyer" else "seller",
-                }
-                for ao in active
-            ]
+            active_summary = []
+            for ao in active:
+                ls = ao.get("logistics_status") or "none"
+                is_log = ls in ("awaiting_farmer", "awaiting_buyer")
+                if is_log:
+                    waiting_on = "buyer" if ls == "awaiting_buyer" else "seller"
+                    next_tool = "set_order_logistics"
+                else:
+                    waiting_on = "buyer" if ao["status"] == "awaiting_buyer" else "seller"
+                    next_tool = "buyer_reply" if waiting_on == "buyer" else "farmer_price"
+                active_summary.append(
+                    {
+                        "order_id": ao["id"],
+                        "crop": ao["crop"],
+                        "status": ao["status"],
+                        "missed_call": ao["status"] == "callback_failed",
+                        "price_round": ao["rounds"],
+                        "current_offer": ao["offer"],
+                        "last_farmer_price": _last_farmer_price(ao),
+                        "final_price": ao.get("final_price"),
+                        "logistics_status": ls,
+                        "logistics_round": ao.get("logistics_rounds") or 0,
+                        "pickup_date": ao.get("pickup_date"),
+                        "pickup_time": ao.get("pickup_time"),
+                        "pickup_location": ao.get("pickup_location"),
+                        "payment_method": ao.get("payment_method"),
+                        "their_role": ao.get("my_role"),
+                        "waiting_on": waiting_on,
+                        "next_tool": next_tool,
+                    }
+                )
             active_block = (
                 f" ONGOING NEGOTIATIONS: {json.dumps(active_summary)}. "
                 "FIRST check if they want to continue an ongoing negotiation or buy/sell something new. "
-                "If they say continue, call resume_negotiation(order_id), recap where it stopped, and continue "
-                "using farmer_price (seller) or buyer_reply (buyer)."
+                "If they say continue, call resume_negotiation(order_id) first. "
+                "If logistics_status is awaiting_buyer or awaiting_farmer, recap the exact delivery date, time, location, "
+                "payment method, and round, and continue with set_order_logistics (accept=true only if ALL terms work unchanged; "
+                "otherwise accept=false with counter terms). "
+                "Otherwise recap the price round and latest offer, and continue using farmer_price (seller) or buyer_reply (buyer)."
             )
         return (
             f"CALL CONTEXT: inbound call from a known caller: name={user['name']}, location={user['location']}, "
