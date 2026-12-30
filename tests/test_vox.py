@@ -774,6 +774,52 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Hi Amina", msg["token"])
             self.assertIn("cut off", msg["token"].lower())
 
+    async def test_call_transcripts_and_dashboard_review(self):
+        seller, buyer, lid = await self._seed_market()
+        oid = (
+            await run_tool(
+                buyer, "place_order", {"listing_id": lid, "quantity_tonnes": 2, "offer_price": 450000, "max_price": 450000}
+            )
+        )["order_id"]
+        await asyncio.sleep(0.05)
+
+        # Simulate an outbound call connecting -> greeting is saved to call_logs + call_messages
+        with self.client.websocket_connect("/ws") as ws:
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "setup",
+                        "from": config.TWILIO_NUMBER,
+                        "to": seller["phone"],
+                        "callSid": "CA_TRANSCRIPT_1",
+                        "customParameters": {"order_id": str(oid), "purpose": "farmer_offer"},
+                    }
+                )
+            )
+            _ = json.loads(ws.receive_text())
+        config.store.append_call_message("CA_TRANSCRIPT_1", "caller", "Yes, 450 thousand works for me.", 1)
+        config.store.append_call_message("CA_TRANSCRIPT_1", "agent", "Great, I have confirmed the order.", 1)
+
+        # /api/dashboard includes call list and order calls_count
+        dash = self.client.get("/api/dashboard").json()
+        self.assertTrue(any(c["call_sid"] == "CA_TRANSCRIPT_1" and c["message_count"] == 3 for c in dash["calls"]))
+        ord_row = next(o for o in dash["orders"] if o["id"] == oid)
+        self.assertEqual(ord_row["calls_count"], 1)
+
+        # /api/calls/{call_sid} returns masked phone and ordered transcript
+        tr = self.client.get("/api/calls/CA_TRANSCRIPT_1").json()
+        self.assertTrue(tr["ok"])
+        self.assertEqual(tr["call"]["caller_name"], "Emeka")
+        self.assertTrue(tr["call"]["caller_phone"].startswith("***"))
+        self.assertEqual([m["role"] for m in tr["messages"]], ["agent", "caller", "agent"])
+
+        # /api/orders/{order_id}/calls returns linked calls
+        oc = self.client.get(f"/api/orders/{oid}/calls").json()
+        self.assertTrue(oc["ok"] and len(oc["calls"]) == 1)
+
+        # Unknown call_sid returns 404
+        self.assertEqual(self.client.get("/api/calls/CA_MISSING").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

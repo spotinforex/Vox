@@ -70,10 +70,35 @@ def _serialize_order(o: dict) -> dict:
     }
 
 
+def _serialize_call(c: dict) -> dict:
+    return {
+        "call_sid": c["call_sid"],
+        "caller_name": c.get("caller_name") or "Unknown",
+        "caller_role": c.get("caller_role") or "",
+        "caller_phone": mask(c.get("phone")),
+        "order_id": c.get("order_id"),
+        "purpose": c.get("purpose") or "inbound",
+        "direction": c.get("direction") or "inbound",
+        "started_at": c.get("started_at"),
+        "ended_at": c.get("ended_at"),
+        "duration_s": c.get("duration_s"),
+        "message_count": int(c.get("message_count") or 0),
+    }
+
+
 @router.get("/api/dashboard")
 async def api_dashboard():
     listings = [_serialize_listing(l) for l in config.store.list_all_listings()]
     orders = [_serialize_order(o) for o in config.store.list_all_orders()]
+    calls = [_serialize_call(c) for c in config.store.list_call_logs(limit=40)]
+    calls_by_order: dict[int, list[dict]] = {}
+    for c in calls:
+        if c["order_id"] is not None:
+            calls_by_order.setdefault(int(c["order_id"]), []).append(c)
+    for o in orders:
+        o_calls = calls_by_order.get(int(o["id"]), [])
+        o["calls_count"] = len(o_calls)
+        o["latest_call_sid"] = o_calls[0]["call_sid"] if o_calls else None
     escalations = [
         o
         for o in orders
@@ -91,9 +116,27 @@ async def api_dashboard():
             1 for o in orders if o["status"] in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating")
         ),
         "escalated_orders": len(escalations),
+        "total_calls": len(calls),
         "updated_at": round(time.time(), 3),
     }
-    return JSONResponse({"summary": summary, "escalations": escalations, "orders": orders, "listings": listings})
+    return JSONResponse(
+        {"summary": summary, "escalations": escalations, "orders": orders, "listings": listings, "calls": calls}
+    )
+
+
+@router.get("/api/calls/{call_sid}")
+async def api_call_transcript(call_sid: str):
+    log_row = config.store.get_call_log(call_sid)
+    if not log_row:
+        return JSONResponse({"ok": False, "reason": "call not found"}, status_code=404)
+    messages = config.store.get_call_messages(call_sid)
+    return JSONResponse({"ok": True, "call": _serialize_call(log_row), "messages": messages})
+
+
+@router.get("/api/orders/{order_id}/calls")
+async def api_order_calls(order_id: int):
+    calls = [_serialize_call(c) for c in config.store.list_call_logs(limit=40, order_id=order_id)]
+    return JSONResponse({"ok": True, "order_id": order_id, "calls": calls})
 
 
 @router.get("/dashboard")
