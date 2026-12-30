@@ -28,9 +28,21 @@ def _last_farmer_price(order: dict) -> float | None:
     return None
 
 
+def _fmt_qty_sms(qty_tonnes: float | int) -> str:
+    """Format stored metric tonnes as bags by default for SMS copy (100 kg standard bag)."""
+    t = float(qty_tonnes)
+    bags = t / 0.1
+    if bags >= 1 or abs(bags - round(bags)) < 1e-6:
+        b = round(bags, 1)
+        b_txt = str(int(b)) if b.is_integer() else f"{b:g}"
+        return f"{b_txt} bag" if b == 1 else f"{b_txt} bags"
+    kg = round(t * 1000)
+    return f"{kg}kg"
+
+
 def build_buyer_sms(order: dict, purpose: str = "buyer_result") -> str:
     crop = order["crop"]
-    qty = order["quantity_tonnes"]
+    qty_txt = _fmt_qty_sms(order["quantity_tonnes"])
     if purpose == "buyer_logistics":
         parts = [
             f"{order.get('pickup_date') or 'TBD'}",
@@ -39,30 +51,30 @@ def build_buyer_sms(order: dict, purpose: str = "buyer_result") -> str:
         when = " ".join(p for p in parts if p)
         pay = (order.get("payment_method") or "TBD").replace("_", " ")
         return (
-            f"Vox: Delivery proposal for order #{order['id']} ({qty:g}t {crop}): "
+            f"Vox: Delivery proposal for order #{order['id']} ({qty_txt} {crop}): "
             f"{when}, pay {pay} (round {order.get('logistics_rounds') or 1}/3). "
             "Call Vox to accept or counter."
         )
     if purpose == "buyer_counter" and order["status"] == "awaiting_buyer":
         farmer_p = _last_farmer_price(order)
-        price_txt = f"NGN {round(farmer_p):,}/t" if farmer_p is not None else "a counter price"
+        price_txt = f"NGN {round(farmer_p):,}/bag" if farmer_p is not None else "a counter price"
         return (
-            f"Vox: Order #{order['id']} ({qty:g}t {crop}), seller countered {price_txt} "
+            f"Vox: Order #{order['id']} ({qty_txt} {crop}), seller countered {price_txt} "
             f"(round {order['rounds']}/3). Call Vox to accept or counter."
         )
     if order["status"] == "confirmed":
         price = order["final_price"] if order.get("final_price") is not None else order["offer"]
         return (
-            f"Vox: Order #{order['id']} ({qty:g}t {crop}) CONFIRMED at NGN {round(price):,}/t. "
+            f"Vox: Order #{order['id']} ({qty_txt} {crop}) CONFIRMED at NGN {round(price):,}/bag. "
             "Saved in Vox."
         )
     if order["status"] == "callback_failed":
         return (
-            f"Vox: Could not reach seller for order #{order['id']} ({qty:g}t {crop}). "
+            f"Vox: Could not reach seller for order #{order['id']} ({qty_txt} {crop}). "
             "Our team will follow up shortly."
         )
     return (
-        f"Vox: No deal yet on order #{order['id']} ({qty:g}t {crop}). "
+        f"Vox: No deal yet on order #{order['id']} ({qty_txt} {crop}). "
         "Escalated; our team will follow up."
     )
 
@@ -103,12 +115,12 @@ async def send_buyer_sms(order_id: int, purpose: str = "buyer_result") -> bool:
 
 def build_farmer_sms(order: dict, purpose: str = "farmer_offer") -> str:
     crop = order["crop"]
-    qty = order["quantity_tonnes"]
+    qty_txt = _fmt_qty_sms(order["quantity_tonnes"])
     if purpose == "farmer_logistics":
         when = " ".join(p for p in (order.get("pickup_date") or "TBD", order.get("pickup_time") or "") if p).strip()
         pay = (order.get("payment_method") or "TBD").replace("_", " ")
         return (
-            f"Vox: Delivery proposal for order #{order['id']} ({qty:g}t {crop}): "
+            f"Vox: Delivery proposal for order #{order['id']} ({qty_txt} {crop}): "
             f"{when}, pay {pay} (round {order.get('logistics_rounds') or 1}/3). "
             "We tried calling 3 times. Call Vox to accept or counter."
         )
@@ -116,15 +128,15 @@ def build_farmer_sms(order: dict, purpose: str = "farmer_offer") -> str:
         if order.get("status") == "confirmed":
             price = order["final_price"] if order.get("final_price") is not None else order["offer"]
             return (
-                f"Vox: Order #{order['id']} ({qty:g}t {crop}) CONFIRMED at NGN {round(price):,}/t. "
+                f"Vox: Order #{order['id']} ({qty_txt} {crop}) CONFIRMED at NGN {round(price):,}/bag. "
                 "Call Vox to arrange delivery."
             )
         return (
-            f"Vox: No deal reached on order #{order['id']} ({qty:g}t {crop}). "
+            f"Vox: No deal reached on order #{order['id']} ({qty_txt} {crop}). "
             "Escalated; our team will follow up."
         )
     return (
-        f"Vox: A buyer placed order #{order['id']} ({qty:g}t {crop}) at NGN {round(order['offer']):,}/t. "
+        f"Vox: A buyer placed order #{order['id']} ({qty_txt} {crop}) at NGN {round(order['offer']):,}/bag. "
         "We tried calling 3 times. Call Vox back to continue."
     )
 
@@ -160,13 +172,57 @@ async def send_farmer_sms(order_id: int, purpose: str = "farmer_offer") -> bool:
 
 def build_receipt_sms(order: dict) -> str:
     price = order["final_price"] if order.get("final_price") is not None else order["offer"]
+    qty_txt = _fmt_qty_sms(order["quantity_tonnes"])
     when = " ".join(p for p in (order.get("pickup_date") or "TBD", order.get("pickup_time") or "") if p).strip()
     loc = order.get("pickup_location") or "agreed location"
     pay = (order.get("payment_method") or "TBD").replace("_", " ")
     return (
-        f"Vox Receipt #{order['id']}: {order['quantity_tonnes']:g}t {order['crop']} "
-        f"at NGN {round(price):,}/t. Pickup: {when}, {loc}. Pay: {pay}."
+        f"Vox Receipt #{order['id']}: {qty_txt} {order['crop']} "
+        f"at NGN {round(price):,}/bag. Pickup: {when}, {loc}. Pay: {pay}."
     )
+
+
+def build_cancelled_sms(order: dict, cancelled_by: str) -> str:
+    qty_txt = _fmt_qty_sms(order["quantity_tonnes"])
+    who = "buyer" if cancelled_by == "buyer" else "seller"
+    return (
+        f"Vox: Order #{order['id']} ({qty_txt} {order['crop']}) was CANCELLED by the {who}. "
+        "Call Vox anytime to place a new order or update listings."
+    )
+
+
+async def send_order_cancelled_sms(order_id: int, cancelled_by: str) -> bool:
+    """Notify the opposite party via SMS when a buyer or seller cancels an order."""
+    order = config.store.get_order(order_id)
+    if not order:
+        return False
+    recipient = "farmer" if cancelled_by == "buyer" else "buyer"
+    phone = order.get("farmer_phone") if recipient == "farmer" else order.get("buyer_phone")
+    if not phone:
+        return False
+    body = build_cancelled_sms(order, cancelled_by)
+    t0 = time.perf_counter()
+    try:
+        msg = await asyncio.to_thread(
+            config.twilio.messages.create,
+            to=phone,
+            from_=getattr(config, "SMS_FROM", None) or config.TWILIO_NUMBER,
+            body=body,
+            status_callback=build_url("/sms-status", order_id=order_id, recipient=recipient),
+        )
+        ev(
+            "cancel_sms_sent",
+            order_id=order_id,
+            recipient=recipient,
+            cancelled_by=cancelled_by,
+            ms=ms(t0),
+            message_sid=getattr(msg, "sid", None),
+            to=mask(phone),
+        )
+        return True
+    except Exception as e:
+        ev("cancel_sms_error", order_id=order_id, recipient=recipient, ms=ms(t0), error=repr(e)[:200], to=mask(phone))
+        return False
 
 
 async def send_deal_receipt_sms(order_id: int) -> None:

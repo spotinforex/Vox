@@ -10,7 +10,12 @@ from vox.domain.haggle import buyer_negotiate, haggle, propose_logistics
 from vox.domain.locations import resolve_location
 from vox.domain.units import to_tonnes
 from vox.services.tasks import spawn_bg
-from vox.services.telephony import send_deal_receipt_sms, trigger_buyer_notification, trigger_farmer_callback
+from vox.services.telephony import (
+    send_deal_receipt_sms,
+    send_order_cancelled_sms,
+    trigger_buyer_notification,
+    trigger_farmer_callback,
+)
 
 _order_rate: dict[str, list[float]] = defaultdict(list)
 
@@ -220,7 +225,10 @@ TOOLS = [
     },
     {
         "name": "cancel_order",
-        "description": "Cancel a buyer's pending or active order before it is confirmed. Releases reserved stock back to the listing.",
+        "description": (
+            "Cancel a pending or active order (allowed for either the buyer or the seller on that order). "
+            "Releases reserved stock back to the listing and sends an SMS notification to the other party."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"order_id": {"type": "integer"}},
@@ -430,7 +438,20 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         if listing["phone"] != phone:
             return {"ok": False, "reason": "you can only cancel your own listings"}
         updated = config.store.update_listing(lid, status="cancelled")
-        return {"ok": True, "listing_id": lid, "status": updated["status"]}
+        cancelled_orders = []
+        for o in config.store.list_all_orders():
+            if o.get("listing_id") == lid and o.get("status") in (
+                "pending",
+                "calling",
+                "calling_farmer",
+                "awaiting_buyer",
+                "negotiating",
+            ):
+                config.store.update_order(o["id"], status="cancelled")
+                config.store.release_listing_qty(lid, float(o["quantity_tonnes"]))
+                spawn_bg(send_order_cancelled_sms(o["id"], cancelled_by="seller"))
+                cancelled_orders.append(o["id"])
+        return {"ok": True, "listing_id": lid, "status": updated["status"], "cancelled_orders": cancelled_orders}
 
     if name == "search_listings":
         crop = str(a.get("crop", "")).strip()
@@ -534,13 +555,20 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
         order = config.store.get_order(oid)
         if not order:
             return {"ok": False, "reason": "order not found"}
-        if order.get("buyer_phone") != phone:
-            return {"ok": False, "reason": "only the buyer can cancel their own order"}
-        if order["status"] not in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating"):
+        is_buyer = order.get("buyer_phone") == phone
+        is_seller = order.get("farmer_phone") == phone
+        if not (is_buyer or is_seller):
+            return {"ok": False, "reason": "only the buyer or seller on this order can cancel it"}
+        can_cancel_price = order["status"] in ("pending", "calling", "calling_farmer", "awaiting_buyer", "negotiating")
+        can_cancel_logistics = order.get("logistics_status") in ("awaiting_buyer", "awaiting_farmer")
+        if not (can_cancel_price or can_cancel_logistics):
             return {"ok": False, "reason": f"cannot cancel order with status {order['status']}"}
+        cancelled_by = "buyer" if is_buyer else "seller"
         config.store.update_order(oid, status="cancelled")
-        config.store.release_listing_qty(order["listing_id"], float(order["quantity_tonnes"]))
-        return {"ok": True, "order_id": oid, "status": "cancelled"}
+        if can_cancel_price:
+            config.store.release_listing_qty(order["listing_id"], float(order["quantity_tonnes"]))
+        spawn_bg(send_order_cancelled_sms(oid, cancelled_by=cancelled_by))
+        return {"ok": True, "order_id": oid, "status": "cancelled", "notified": "seller" if is_buyer else "buyer"}
 
     if name == "get_my_status":
         user = config.store.get_user(phone)
