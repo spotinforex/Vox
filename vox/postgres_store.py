@@ -243,6 +243,9 @@ class PostgresStore:
         *,
         grade: str | None = None,
         delivery_terms: str | None = None,
+        is_perishable: bool = False,
+        shelf_life_days: int | None = None,
+        expires_at: float | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         status = "active" if quantity_tonnes > 0 else "sold_out"
@@ -251,8 +254,9 @@ class PostgresStore:
             row = conn.execute(
                 """
                 INSERT INTO listings
-                    (phone, crop, location, quantity_tonnes, reserved_tonnes, asking_price, min_price, grade, delivery_terms, status, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s)
+                    (phone, crop, location, quantity_tonnes, reserved_tonnes, asking_price, min_price,
+                     grade, delivery_terms, is_perishable, shelf_life_days, expires_at, status, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -264,6 +268,9 @@ class PostgresStore:
                     min_price,
                     grade.strip() if grade else None,
                     delivery_terms.strip() if delivery_terms else None,
+                    bool(is_perishable),
+                    shelf_life_days,
+                    expires_at,
                     status,
                     now,
                     now,
@@ -306,6 +313,9 @@ class PostgresStore:
         min_price: float | None = None,
         grade: str | None = None,
         delivery_terms: str | None = None,
+        is_perishable: bool | None = None,
+        shelf_life_days: int | None = None,
+        expires_at: float | None = None,
         status: str | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
@@ -320,6 +330,9 @@ class PostgresStore:
             new_min = current["min_price"] if min_price is None else min_price
             new_grade = current.get("grade") if grade is None else grade
             new_dt = current.get("delivery_terms") if delivery_terms is None else delivery_terms
+            new_perish = bool(current.get("is_perishable")) if is_perishable is None else bool(is_perishable)
+            new_shelf = current.get("shelf_life_days") if shelf_life_days is None else shelf_life_days
+            new_exp = current.get("expires_at") if expires_at is None else expires_at
             if status is None:
                 new_status = "sold_out" if new_qty <= 0 else current.get("status", "active")
                 if new_status == "sold_out" and new_qty > 0:
@@ -330,10 +343,11 @@ class PostgresStore:
                 """
                 UPDATE listings
                 SET quantity_tonnes = %s, reserved_tonnes = %s, asking_price = %s, min_price = %s,
-                    grade = %s, delivery_terms = %s, status = %s, updated_at = %s
+                    grade = %s, delivery_terms = %s, is_perishable = %s, shelf_life_days = %s, expires_at = %s,
+                    status = %s, updated_at = %s
                 WHERE id = %s
                 """,
-                (new_qty, new_res, new_ask, new_min, new_grade, new_dt, new_status, now, listing_id),
+                (new_qty, new_res, new_ask, new_min, new_grade, new_dt, new_perish, new_shelf, new_exp, new_status, now, listing_id),
             )
             return conn.execute(
                 """
@@ -397,6 +411,7 @@ class PostgresStore:
         self, crop: str, quantity_tonnes: float | None = None, limit: int = 3
     ) -> tuple[list[dict[str, Any]], int]:
         needle = f"%{crop.strip().lower()}%"
+        now = time.time()
 
         def _op(conn):
             return conn.execute(
@@ -406,10 +421,11 @@ class PostgresStore:
                 LEFT JOIN users u ON u.phone = l.phone
                 WHERE l.status = 'active'
                   AND (l.quantity_tonnes - COALESCE(l.reserved_tonnes, 0)) > 0
+                  AND (l.expires_at IS NULL OR l.expires_at > %s)
                   AND LOWER(l.crop) LIKE %s
                 ORDER BY l.asking_price ASC, l.id ASC
                 """,
-                (needle,),
+                (now, needle),
             ).fetchall()
 
         all_crop_hits = self._run(_op)
