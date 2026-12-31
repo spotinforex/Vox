@@ -723,3 +723,93 @@ class PostgresStore:
             ).fetchall()
 
         return self._run(_op)
+
+    # ---------- Market price cache ----------
+    @staticmethod
+    def _decode_price_cache(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        raw_payload = d.pop("payload_json", None)
+        if isinstance(raw_payload, str):
+            try:
+                d["payload"] = json.loads(raw_payload)
+            except json.JSONDecodeError:
+                d["payload"] = {}
+        elif isinstance(raw_payload, dict):
+            d["payload"] = raw_payload
+        else:
+            d["payload"] = {}
+        return d
+
+    def get_cached_market_price(
+        self,
+        cache_key: str,
+        *,
+        now: float | None = None,
+        allow_expired: bool = False,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else now
+
+        def _op(conn):
+            if allow_expired:
+                row = conn.execute(
+                    "SELECT * FROM market_prices_cache WHERE cache_key = %s",
+                    (cache_key,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM market_prices_cache WHERE cache_key = %s AND expires_at > %s",
+                    (cache_key, ts),
+                ).fetchone()
+            return self._decode_price_cache(row)
+
+        return self._run(_op)
+
+    def upsert_cached_market_price(self, entry: dict[str, Any]) -> dict[str, Any]:
+        payload = entry.get("payload") or {}
+
+        def _op(conn):
+            row = conn.execute(
+                """
+                INSERT INTO market_prices_cache (
+                    cache_key, crop, location, source, price_per_kg,
+                    raw_price, raw_unit, price_type, currency,
+                    reference_date, market_name, payload_json, fetched_at, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    crop = EXCLUDED.crop,
+                    location = EXCLUDED.location,
+                    source = EXCLUDED.source,
+                    price_per_kg = EXCLUDED.price_per_kg,
+                    raw_price = EXCLUDED.raw_price,
+                    raw_unit = EXCLUDED.raw_unit,
+                    price_type = EXCLUDED.price_type,
+                    currency = EXCLUDED.currency,
+                    reference_date = EXCLUDED.reference_date,
+                    market_name = EXCLUDED.market_name,
+                    payload_json = EXCLUDED.payload_json,
+                    fetched_at = EXCLUDED.fetched_at,
+                    expires_at = EXCLUDED.expires_at
+                RETURNING *
+                """,
+                (
+                    entry["cache_key"],
+                    entry["crop"],
+                    entry["location"],
+                    entry["source"],
+                    entry.get("price_per_kg"),
+                    float(entry["raw_price"]),
+                    entry["raw_unit"],
+                    entry.get("price_type"),
+                    entry.get("currency") or "NGN",
+                    entry.get("reference_date"),
+                    entry.get("market_name"),
+                    Jsonb(payload),
+                    float(entry["fetched_at"]),
+                    float(entry["expires_at"]),
+                ),
+            ).fetchone()
+            return self._decode_price_cache(row)
+
+        return self._run(_op)

@@ -120,6 +120,27 @@ CREATE TABLE IF NOT EXISTS call_messages (
 
 CREATE INDEX IF NOT EXISTS idx_call_messages_call_sid ON call_messages (call_sid, id);
 
+-- Cached external market reference prices (HDX HAPI / WFP Nigeria + Opaindex fallback)
+CREATE TABLE IF NOT EXISTS market_prices_cache (
+    cache_key TEXT PRIMARY KEY,
+    crop TEXT NOT NULL,
+    location TEXT NOT NULL,
+    source TEXT NOT NULL,
+    price_per_kg DOUBLE PRECISION,
+    raw_price DOUBLE PRECISION NOT NULL,
+    raw_unit TEXT NOT NULL,
+    price_type TEXT,
+    currency TEXT NOT NULL DEFAULT 'NGN',
+    reference_date TEXT,
+    market_name TEXT,
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    fetched_at DOUBLE PRECISION NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_prices_crop_loc ON market_prices_cache (crop, location);
+CREATE INDEX IF NOT EXISTS idx_market_prices_expires_at ON market_prices_cache (expires_at);
+
 -- Lock down Supabase PostgREST public access (anon/authenticated roles).
 -- The FastAPI server connects via DATABASE_URL (server-side Postgres role), which bypasses RLS.
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -127,3 +148,4 @@ ALTER TABLE listings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE call_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE call_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE market_prices_cache ENABLE ROW LEVEL SECURITY;

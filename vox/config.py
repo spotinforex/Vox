@@ -44,6 +44,11 @@ RETRY_BACKOFF_BASE_S = float(os.getenv("VOX_RETRY_BACKOFF_S", "2.0"))
 MAX_ORDERS_PER_HOUR = max(1, int(os.getenv("VOX_MAX_ORDERS_PER_HOUR", "10")))
 STARTUP_RETRIES = max(1, int(os.getenv("VOX_STARTUP_RETRIES", "5")))
 STARTUP_RETRY_BASE_S = float(os.getenv("VOX_STARTUP_RETRY_BASE_S", "1.5"))
+PRICE_CACHE_TTL_HOURS = max(1.0, float(os.getenv("VOX_PRICE_CACHE_TTL_HOURS", "24")))
+PRICE_API_TIMEOUT_S = max(1.0, float(os.getenv("VOX_PRICE_API_TIMEOUT_S", "8.0")))
+HDX_APP_IDENTIFIER = os.getenv("HDX_APP_IDENTIFIER", "").strip()
+HDX_APP_NAME = os.getenv("VOX_HDX_APP_NAME", "vox-marketplace").strip()
+HDX_APP_EMAIL = os.getenv("VOX_HDX_APP_EMAIL", "contact@voxmarketplace.ng").strip()
 NO_ANSWER_STATUSES = {"no-answer", "busy", "failed", "canceled"}
 
 STATIC_DIR = Path(__file__).with_name("static")

@@ -1,6 +1,7 @@
 """LLM tool schemas and execution handlers."""
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import defaultdict
 from typing import Any
@@ -16,6 +17,7 @@ from vox.domain.perishability import (
     infer_perishability,
 )
 from vox.domain.units import to_tonnes
+from vox.services.market_prices import lookup_market_price
 from vox.services.tasks import spawn_bg
 from vox.services.telephony import (
     send_deal_receipt_sms,
@@ -164,6 +166,33 @@ TOOLS = [
             "type": "object",
             "properties": {"listing_id": {"type": "integer"}},
             "required": ["listing_id"],
+        },
+    },
+    {
+        "name": "search_market_price",
+        "description": (
+            "Look up the standard/going Nigerian market price for a crop so buyers or sellers know what price to place or offer. "
+            "Uses cached DB prices within the refresh window, backed by WFP Nigeria market data (HDX HAPI) with Opaindex fallback. "
+            "DEFAULT unit is 'bags' (pass bag_weight_kg, e.g. 50 or 100)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "crop": {"type": "string"},
+                "location": {
+                    "type": "string",
+                    "description": "Optional Nigerian state or city. Defaults to the caller's profile location if known.",
+                },
+                "unit": {
+                    "type": "string",
+                    "enum": ["bags", "tonnes", "kg", "bags_100kg", "bags_50kg"],
+                },
+                "bag_weight_kg": {
+                    "type": "number",
+                    "description": "Weight of each bag in kg (e.g. 50 or 100) when unit is 'bags'.",
+                },
+            },
+            "required": ["crop"],
         },
     },
     {
@@ -525,6 +554,24 @@ async def run_tool(s: dict, name: str, a: dict) -> dict:
                 spawn_bg(send_order_cancelled_sms(o["id"], cancelled_by="seller"))
                 cancelled_orders.append(o["id"])
         return {"ok": True, "listing_id": lid, "status": updated["status"], "cancelled_orders": cancelled_orders}
+
+    if name == "search_market_price":
+        crop = str(a.get("crop", "")).strip()
+        if not crop:
+            return {"ok": False, "reason": "crop is required"}
+        loc = str(a.get("location", "")).strip() or None
+        if not loc:
+            user = config.store.get_user(phone) if phone else None
+            if user and user.get("location"):
+                loc = str(user["location"]).strip()
+        bag_w = _pos_float(a.get("bag_weight_kg"))
+        return await asyncio.to_thread(
+            lookup_market_price,
+            crop,
+            loc,
+            a.get("unit"),
+            bag_w,
+        )
 
     if name == "search_listings":
         crop = str(a.get("crop", "")).strip()
