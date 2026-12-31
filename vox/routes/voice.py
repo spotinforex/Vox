@@ -21,7 +21,13 @@ router = APIRouter()
 
 
 @router.api_route("/voice", methods=["GET", "POST"])
-async def voice(order_id: int | None = None, purpose: str | None = None, dropped_retry: str | None = None):
+async def voice(
+    request: Request,
+    order_id: int | None = None,
+    purpose: str | None = None,
+    dropped_retry: str | None = None,
+    caller_phone: str | None = None,
+):
     if order_id is not None and not config.store.get_order(order_id):
         ev("voice_webhook_missing_order", order_id=order_id, purpose=purpose)
         xml = (
@@ -31,7 +37,18 @@ async def voice(order_id: int | None = None, purpose: str | None = None, dropped
         )
         return Response(xml, media_type="text/xml")
 
-    ev("voice_webhook", order_id=order_id, purpose=purpose, dropped_retry=dropped_retry)
+    if not caller_phone and request.method == "POST":
+        raw_body = (await request.body()).decode("utf-8", errors="ignore")
+        form = parse_qs(raw_body)
+        caller_phone = (form.get("caller_phone", [""])[0]).strip() or None
+
+    ev(
+        "voice_webhook",
+        order_id=order_id,
+        purpose=purpose,
+        dropped_retry=dropped_retry,
+        browser_call=bool(caller_phone),
+    )
     params = ""
     if order_id is not None:
         params += f'<Parameter name="order_id" value={quoteattr(str(order_id))}/>'
@@ -39,6 +56,8 @@ async def voice(order_id: int | None = None, purpose: str | None = None, dropped
         params += f'<Parameter name="purpose" value={quoteattr(purpose)}/>'
     if dropped_retry:
         params += f'<Parameter name="dropped_retry" value={quoteattr(str(dropped_retry))}/>'
+    if caller_phone:
+        params += f'<Parameter name="caller_phone" value={quoteattr(str(caller_phone))}/>'
 
     tts = f' ttsProvider="ElevenLabs" voice={quoteattr(config.VOICE)}' if config.VOICE else ""
     xml = (

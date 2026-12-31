@@ -120,6 +120,53 @@
       box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.18);
     }
 
+    .test-call-panel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    .test-call-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .test-call-input {
+      padding: 7px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+      width: 210px;
+      color: var(--text);
+      background: var(--surface-alt);
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: 1px solid var(--accent);
+    }
+    .btn-primary:hover:not(:disabled) { opacity: 0.92; }
+    .btn-danger {
+      background: var(--danger);
+      color: #fff;
+      border: 1px solid var(--danger);
+    }
+    .btn-danger:hover:not(:disabled) { opacity: 0.92; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .test-call-status {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
     button {
       border: 1px solid var(--border);
       background: var(--surface);
@@ -454,6 +501,26 @@
         <div class="kpi-label">Registered Callers</div>
         <div class="kpi-value mono" id="kpiUsers">0</div>
         <div class="kpi-sub">Buyers &amp; sellers saved</div>
+      </div>
+    </section>
+
+    <section class="test-call-panel" id="testCallPanel">
+      <div>
+        <div class="panel-title">Browser Test Call <span class="count-chip" id="callStateChip">Idle</span></div>
+        <div class="test-call-status" id="callStatusMsg">Test Vox directly from your browser mic via Twilio Voice SDK. Transcripts appear below.</div>
+      </div>
+      <div class="test-call-controls">
+        <input
+          id="testCallerInput"
+          class="test-call-input mono"
+          type="text"
+          value="vox_tester"
+          placeholder="Test phone or caller ID"
+          aria-label="Test caller phone or identity"
+        />
+        <button id="callStartBtn" class="btn-primary" type="button">Start test call</button>
+        <button id="callMuteBtn" type="button" disabled>Mute</button>
+        <button id="callHangupBtn" class="btn-danger" type="button" disabled>Hang up</button>
       </div>
     </section>
 
@@ -829,6 +896,151 @@
 
     refresh();
     schedule();
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/@twilio/voice-sdk@2.12.1/dist/twilio.min.js" crossorigin="anonymous"></script>
+  <script>
+    (() => {
+      const startBtn = document.getElementById("callStartBtn");
+      const muteBtn = document.getElementById("callMuteBtn");
+      const hangupBtn = document.getElementById("callHangupBtn");
+      const callerInput = document.getElementById("testCallerInput");
+      const stateChip = document.getElementById("callStateChip");
+      const statusMsg = document.getElementById("callStatusMsg");
+
+      let device = null;
+      let activeCall = null;
+      let callTimer = null;
+      let callStartedAt = 0;
+      let isMuted = false;
+
+      function setCallUI(state, message, chipClass = "") {
+        stateChip.textContent = state;
+        stateChip.className = chipClass ? `count-chip ${chipClass}` : "count-chip";
+        statusMsg.textContent = message;
+      }
+
+      function fmtElapsed(sec) {
+        const m = String(Math.floor(sec / 60)).padStart(2, "0");
+        const s = String(sec % 60).padStart(2, "0");
+        return `${m}:${s}`;
+      }
+
+      function stopTimer() {
+        clearInterval(callTimer);
+        callTimer = null;
+      }
+
+      function resetControls() {
+        stopTimer();
+        activeCall = null;
+        isMuted = false;
+        muteBtn.textContent = "Mute";
+        muteBtn.disabled = true;
+        hangupBtn.disabled = true;
+        startBtn.disabled = false;
+        callerInput.disabled = false;
+      }
+
+      if (location.protocol !== "https:" && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+        setCallUI("HTTPS needed", "Open this dashboard over HTTPS or localhost so your browser allows microphone access.", "danger");
+      }
+
+      startBtn.addEventListener("click", async () => {
+        const TwilioSDK = window.Twilio;
+        if (!TwilioSDK || !TwilioSDK.Device) {
+          setCallUI("SDK Error", "Could not load Twilio Voice JS SDK from CDN.", "danger");
+          return;
+        }
+        const callerId = (callerInput.value || "").trim() || "vox_tester";
+        startBtn.disabled = true;
+        callerInput.disabled = true;
+        setCallUI("Connecting…", `Requesting voice token for ${callerId}…`);
+
+        try {
+          const res = await fetch(`/api/voice/token?identity=${encodeURIComponent(callerId)}`, { cache: "no-store" });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            throw new Error(data.reason || `HTTP ${res.status}`);
+          }
+
+          if (device) {
+            device.destroy();
+            device = null;
+          }
+          function fmtTwilioError(err) {
+            console.error("Twilio Voice SDK error:", err);
+            const parts = [];
+            if (err && err.code) parts.push(`code ${err.code}`);
+            if (err && err.message) parts.push(err.message);
+            if (err && err.explanation) parts.push(err.explanation);
+            if (err && err.twilioError && err.twilioError.message && err.twilioError.message !== err.message) {
+              parts.push(err.twilioError.message);
+            }
+            return parts.join(" · ") || "Twilio voice error.";
+          }
+
+          device = new TwilioSDK.Device(data.token, { logLevel: 1 });
+          device.on("error", (err) => {
+            setCallUI("Error", fmtTwilioError(err), "danger");
+            resetControls();
+          });
+
+          setCallUI("Calling…", `Dialing Vox as ${callerId}…`);
+          activeCall = await device.connect({
+            params: {
+              To: "vox_agent",
+              caller_phone: callerId,
+            },
+          });
+          hangupBtn.disabled = false;
+          muteBtn.disabled = false;
+
+          activeCall.on("accept", () => {
+            callStartedAt = Date.now();
+            setCallUI("On call · 00:00", `Connected to Vox as ${callerId}. Speak into your mic.`);
+            stopTimer();
+            callTimer = setInterval(() => {
+              const sec = Math.floor((Date.now() - callStartedAt) / 1000);
+              stateChip.textContent = `${isMuted ? "Muted" : "On call"} · ${fmtElapsed(sec)}`;
+            }, 1000);
+          });
+
+          activeCall.on("disconnect", () => {
+            setCallUI("Ended", "Call ended. Transcript will appear below shortly.");
+            resetControls();
+            setTimeout(refresh, 1000);
+          });
+
+          activeCall.on("cancel", () => {
+            setCallUI("Cancelled", "Call was cancelled before connecting.");
+            resetControls();
+          });
+
+          activeCall.on("error", (err) => {
+            setCallUI("Error", fmtTwilioError(err), "danger");
+            resetControls();
+          });
+        } catch (err) {
+          setCallUI("Error", err.message || "Could not start test call.", "danger");
+          resetControls();
+        }
+      });
+
+      muteBtn.addEventListener("click", () => {
+        if (!activeCall) return;
+        isMuted = !isMuted;
+        activeCall.mute(isMuted);
+        muteBtn.textContent = isMuted ? "Unmute" : "Mute";
+      });
+
+      hangupBtn.addEventListener("click", () => {
+        if (activeCall) {
+          activeCall.disconnect();
+        } else if (device) {
+          device.disconnectAll();
+        }
+      });
+    })();
   </script>
 </body>
 </html>
