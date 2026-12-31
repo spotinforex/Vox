@@ -227,7 +227,44 @@ def build_greeting(s: dict) -> str:
     )
 
 
+def _recent_drop_recap(s: dict, max_rounds: int = 3) -> str:
+    """Include the last 3 caller/agent rounds when calling back after a mid-deal drop."""
+    if not s.get("dropped_retry") or not s.get("phone"):
+        return ""
+    try:
+        recent = config.store.get_recent_call_rounds(
+            s["phone"],
+            order_id=s.get("order_id"),
+            exclude_call_sid=s.get("call_sid"),
+            max_rounds=max_rounds,
+        )
+    except Exception:
+        return ""
+    if not recent:
+        return ""
+    lines = []
+    for m in recent:
+        speaker = "Caller" if m.get("role") == "caller" else "Agent"
+        content = " ".join(str(m.get("content") or "").split())
+        if len(content) > 280:
+            content = content[:277].rstrip() + "..."
+        lines.append(f"Round {int(m.get('turn') or 0)} - {speaker}: {content}")
+    joined = "\n".join(lines)
+    return (
+        "\nRECENT DROPPED CALL HISTORY (last 3 rounds, oldest to newest):\n"
+        f"{joined}\n"
+        "The previous call dropped right after this. Pick up right from that moment "
+        "without asking the caller to repeat details they already gave."
+    )
+
+
 def call_context(s: dict) -> str:
+    base = _build_call_context(s)
+    recap = _recent_drop_recap(s, max_rounds=3)
+    return f"{base}{recap}" if recap else base
+
+
+def _build_call_context(s: dict) -> str:
     oid = s.get("order_id")
     purpose = s.get("purpose")
     if oid and purpose in ("buyer_logistics", "farmer_logistics"):
