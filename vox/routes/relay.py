@@ -45,6 +45,8 @@ def _should_call_back_on_drop(s: dict) -> bool:
     """Only reconnect if the call dropped abruptly during serious order/negotiation/delivery talk."""
     if not s.get("phone"):
         return False
+    if s.get("browser_call") and not str(s.get("phone")).startswith("+"):
+        return False
     if s.get("dropped_retry"):  # never loop reconnect callbacks
         return False
     if s.get("ended_cleanly") or s.get("serious_completed"):
@@ -450,12 +452,14 @@ async def ws_endpoint(ws: WebSocket):
                 oid = cp.get("order_id")
                 purpose = cp.get("purpose") or ("farmer_offer" if oid else "inbound")
                 dropped_retry = str(cp.get("dropped_retry") or "") in ("1", "true", "True")
+                caller_phone = str(cp.get("caller_phone") or "").strip() or None
                 is_outbound = bool(oid) or dropped_retry or msg.get("from") == config.TWILIO_NUMBER
                 s = {
-                    "phone": msg.get("to") if is_outbound else msg.get("from"),  # outbound: recipient is the "to"
+                    "phone": caller_phone or (msg.get("to") if is_outbound else msg.get("from")),  # outbound: recipient is the "to"
                     "order_id": int(oid) if oid else None,
                     "purpose": purpose,
                     "dropped_retry": dropped_retry,
+                    "browser_call": bool(caller_phone),
                     "serious_active": bool(oid and purpose in SERIOUS_ORDER_PURPOSES),
                     "serious_completed": False,
                     "ended_cleanly": False,

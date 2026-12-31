@@ -91,6 +91,7 @@ class VoxIntegrationTests(unittest.IsolatedAsyncioTestCase):
             messages=SimpleNamespace(create=fake_sms),
         )
         self.client = TestClient(main.app)
+        self.client.auth = (config.DASHBOARD_USER, config.DASHBOARD_PASSWORD)
 
     def tearDown(self):
         config.store.close()

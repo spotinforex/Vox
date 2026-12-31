@@ -1,16 +1,33 @@
 """Read-only operator dashboard and health check routes."""
 from __future__ import annotations
 
+import asyncio
+import secrets
 import time
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from vox import config
 from vox.domain.perishability import days_remaining
-from vox.logging_utils import mask
+from vox.logging_utils import ev, mask
+from vox.services.browser_voice import create_browser_voice_token
 
 router = APIRouter()
+_basic_auth = HTTPBasic()
+
+
+def require_dashboard_auth(credentials: HTTPBasicCredentials = Depends(_basic_auth)) -> str:
+    user_ok = secrets.compare_digest(credentials.username.encode("utf-8"), config.DASHBOARD_USER.encode("utf-8"))
+    pass_ok = secrets.compare_digest(credentials.password.encode("utf-8"), config.DASHBOARD_PASSWORD.encode("utf-8"))
+    if not (user_ok and pass_ok):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid dashboard credentials",
+            headers={"WWW-Authenticate": 'Basic realm="Vox Dashboard"'},
+        )
+    return credentials.username
 
 
 def _serialize_listing(l: dict) -> dict:
@@ -97,7 +114,7 @@ def _serialize_call(c: dict) -> dict:
     }
 
 
-@router.get("/api/dashboard")
+@router.get("/api/dashboard", dependencies=[Depends(require_dashboard_auth)])
 async def api_dashboard():
     listings = [_serialize_listing(l) for l in config.store.list_all_listings()]
     orders = [_serialize_order(o) for o in config.store.list_all_orders()]
@@ -135,7 +152,7 @@ async def api_dashboard():
     )
 
 
-@router.get("/api/calls/{call_sid}")
+@router.get("/api/calls/{call_sid}", dependencies=[Depends(require_dashboard_auth)])
 async def api_call_transcript(call_sid: str):
     log_row = config.store.get_call_log(call_sid)
     if not log_row:
@@ -144,13 +161,28 @@ async def api_call_transcript(call_sid: str):
     return JSONResponse({"ok": True, "call": _serialize_call(log_row), "messages": messages})
 
 
-@router.get("/api/orders/{order_id}/calls")
+@router.get("/api/orders/{order_id}/calls", dependencies=[Depends(require_dashboard_auth)])
 async def api_order_calls(order_id: int):
     calls = [_serialize_call(c) for c in config.store.list_call_logs(limit=40, order_id=order_id)]
     return JSONResponse({"ok": True, "order_id": order_id, "calls": calls})
 
 
-@router.get("/dashboard")
+@router.get("/api/voice/token", dependencies=[Depends(require_dashboard_auth)])
+async def api_voice_token(identity: str = "vox_tester"):
+    try:
+        payload = await asyncio.to_thread(create_browser_voice_token, identity)
+        return JSONResponse(payload)
+    except RuntimeError as err:
+        return JSONResponse({"ok": False, "reason": str(err)}, status_code=400)
+    except Exception as err:
+        ev("browser_voice_token_error", error=repr(err)[:300])
+        return JSONResponse(
+            {"ok": False, "reason": f"Could not create Twilio voice token: {err}"},
+            status_code=500,
+        )
+
+
+@router.get("/dashboard", dependencies=[Depends(require_dashboard_auth)])
 async def dashboard():
     return FileResponse(config.DASHBOARD_HTML, media_type="text/html; charset=utf-8")
 
