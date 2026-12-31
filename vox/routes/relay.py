@@ -12,6 +12,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from vox import config
 from vox.domain.prompts import build_greeting, call_context
 from vox.domain.tools import run_tool
+from vox.domain.text_cleaner import clean_for_speech
 from vox.logging_utils import ev, mask, ms
 from vox.services.assistant import ensure_assistant
 from vox.services.tasks import spawn_bg, t_created_mono
@@ -71,7 +72,7 @@ router = APIRouter()
 
 
 async def send_text(ws: WebSocket, token: str, last: bool) -> None:
-    await ws.send_text(json.dumps({"type": "text", "token": token, "last": last}))
+    await ws.send_text(json.dumps({"type": "text", "token": clean_for_speech(token), "last": last}))
 
 
 def msg_field(resp, key: str):
@@ -88,6 +89,7 @@ def _safe_transcript(fn, *args, **kwargs) -> None:
 
 async def emit(ws: WebSocket, s: dict, tok: str, state: dict, t_prompt: float, turn: int) -> None:
     """Send one piece of reply text to Twilio and record time-to-first-word."""
+    tok = clean_for_speech(tok)  
     if not state["first_sent"]:
         state["first_sent"] = True
         first_ms = ms(t_prompt)

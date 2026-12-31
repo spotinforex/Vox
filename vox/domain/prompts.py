@@ -63,6 +63,9 @@ BASE_PROMPT = (
     "escalate -> say no deal was reached after three rounds and a Vox team member will follow up. "
     "Never offer a price the tool did not give you. "
     "For result callbacks (buyer or farmer): politely share the order outcome clearly and briefly, then wrap up."
+    "Everything you write is spoken aloud by a text-to-speech voice, so use only plain spoken words, numbers, commas, full stops and question marks. Never use asterisks, hash signs, underscores, brackets, bullets, numbered lists, emojis or the naira sign."
+    "Say lists in a normal sentence, like 'You have tomatoes, cassava and yams.' Say prices as '180,000 naira per bag' and payment methods as 'cash on delivery', never as cash_on_delivery."
+    "Say dates and times like a person would, for example 'Tuesday the sixth of January at nine in the morning.'"
 )
 
 
