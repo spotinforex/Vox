@@ -37,11 +37,13 @@ flowchart TD
 - List produce by the bag, the way farmers actually count it. Vox asks how heavy a bag is and does the conversion.
 - Change a price, update the stock or cancel a listing at any time.
 - Say where the farm is. Vox understands all 36 states and the FCT, and asks "Did you mean...?" when it isn't sure what it heard.
+- Ask for the going market price before setting a price, so listings are fair.
 - Hear when a buyer is interested and decide on the spot.
 
 **For buyers**
 
 - Ask what is available and hear the three cheapest matches. Vox never reveals the lowest price a farmer will accept, or anyone's phone number.
+- Ask what a crop normally sells for before making an offer.
 - Make an offer, then counter or accept when the farmer replies.
 - Ask Vox about the status of their orders at any time.
 
@@ -49,6 +51,7 @@ flowchart TD
 
 - Stock is held while an order is in progress, so the same bags can't be promised twice.
 - Vox knows which crops spoil quickly. Expired listings disappear from search, and it warns if a pickup date is too late for fresh produce.
+- When callers ask for a standard price, Vox checks recent Nigerian market price reports (saving answers for a day so calls stay quick) and shares the source and date.
 - Prices and agreements are handled by fixed rules, not by the AI's opinion, so Vox never makes up a price.
 
 **When things go wrong**
@@ -69,6 +72,7 @@ flowchart TD
 - **Backboard** for the AI that holds the conversation
 - **FastAPI** (Python) for the server
 - **Supabase (PostgreSQL)** for data, with a local SQLite fallback
+- **Public Nigerian food price data** (WFP via HDX, with Opaindex as backup) for market price checks
 
 ## Try it
 
