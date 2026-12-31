@@ -695,6 +695,58 @@ class PostgresStore:
 
         return self._run(_op)
 
+    def get_recent_call_rounds(
+        self,
+        phone: str,
+        *,
+        order_id: int | None = None,
+        exclude_call_sid: str | None = None,
+        max_rounds: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Return caller/agent messages from the last `max_rounds` turns of the latest prior call."""
+        if not phone or max_rounds <= 0:
+            return []
+
+        def _op(conn):
+            clauses = ["phone = %s"]
+            params: list[Any] = [phone]
+            if order_id is not None:
+                clauses.append("order_id = %s")
+                params.append(order_id)
+            if exclude_call_sid:
+                clauses.append("call_sid != %s")
+                params.append(exclude_call_sid)
+            where_sql = " AND ".join(clauses)
+            prev = conn.execute(
+                f"SELECT call_sid FROM call_logs WHERE {where_sql} ORDER BY started_at DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            if not prev:
+                return []
+            return conn.execute(
+                """
+                SELECT turn, role, content, created_at
+                FROM call_messages
+                WHERE call_sid = %s AND role IN ('caller', 'agent')
+                ORDER BY id ASC
+                """,
+                (prev["call_sid"],),
+            ).fetchall()
+
+        rows = self._run(_op)
+        msgs = [dict(r) for r in rows if (r.get("content") or "").strip()]
+        if not msgs:
+            return []
+        turns_in_order: list[int] = []
+        seen: set[int] = set()
+        for m in msgs:
+            t = int(m.get("turn") or 0)
+            if t not in seen:
+                seen.add(t)
+                turns_in_order.append(t)
+        keep_turns = set(turns_in_order[-max_rounds:])
+        return [m for m in msgs if int(m.get("turn") or 0) in keep_turns]
+
     def list_call_logs(self, limit: int = 40, order_id: int | None = None) -> list[dict[str, Any]]:
         def _op(conn):
             if order_id is not None:

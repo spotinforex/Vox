@@ -661,6 +661,55 @@ class Store:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_recent_call_rounds(
+        self,
+        phone: str,
+        *,
+        order_id: int | None = None,
+        exclude_call_sid: str | None = None,
+        max_rounds: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Return caller/agent messages from the last `max_rounds` turns of the latest prior call."""
+        if not phone or max_rounds <= 0:
+            return []
+        with self._lock:
+            clauses = ["phone = ?"]
+            params: list[Any] = [phone]
+            if order_id is not None:
+                clauses.append("order_id = ?")
+                params.append(order_id)
+            if exclude_call_sid:
+                clauses.append("call_sid != ?")
+                params.append(exclude_call_sid)
+            where_sql = " AND ".join(clauses)
+            prev = self._conn.execute(
+                f"SELECT call_sid FROM call_logs WHERE {where_sql} ORDER BY started_at DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            if not prev:
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT turn, role, content, created_at
+                FROM call_messages
+                WHERE call_sid = ? AND role IN ('caller', 'agent')
+                ORDER BY id ASC
+                """,
+                (prev["call_sid"],),
+            ).fetchall()
+        msgs = [dict(r) for r in rows if (r["content"] or "").strip()]
+        if not msgs:
+            return []
+        turns_in_order: list[int] = []
+        seen: set[int] = set()
+        for m in msgs:
+            t = int(m.get("turn") or 0)
+            if t not in seen:
+                seen.add(t)
+                turns_in_order.append(t)
+        keep_turns = set(turns_in_order[-max_rounds:])
+        return [m for m in msgs if int(m.get("turn") or 0) in keep_turns]
+
     def list_call_logs(self, limit: int = 40, order_id: int | None = None) -> list[dict[str, Any]]:
         with self._lock:
             if order_id is not None:
