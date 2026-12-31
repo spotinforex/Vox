@@ -81,6 +81,10 @@ Call the Vox demo line: **[add demo number here]**
 
 Say you're a farmer to list something, or a buyer to look for it. Vox currently speaks English. Local languages are on the roadmap.
 
+**Testing via browser**
+
+You can also place a test call straight from the dashboard using your computer's microphone and speakers. Enter a test caller ID (or a phone number starting with `+`) and click **Start test call**. To test both sides, open two tabs with different test IDs: one as a seller to check market prices and list produce, and the other as a buyer to search and see it appear live. Transcripts show up right below the call panel. For full features like outbound negotiation callbacks and SMS receipts, call the phone number directly.
+
 ## Run it yourself
 
 You will need Python 3.13 or newer, [uv](https://docs.astral.sh/uv/), a Twilio account with a voice number, a Backboard API key, and a public web address for your computer, such as an ngrok or dev tunnel link.
