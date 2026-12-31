@@ -108,6 +108,25 @@ class Store:
                     created_at REAL NOT NULL,
                     FOREIGN KEY (call_sid) REFERENCES call_logs(call_sid) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS market_prices_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    crop TEXT NOT NULL,
+                    location TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    price_per_kg REAL,
+                    raw_price REAL NOT NULL,
+                    raw_unit TEXT NOT NULL,
+                    price_type TEXT,
+                    currency TEXT NOT NULL DEFAULT 'NGN',
+                    reference_date TEXT,
+                    market_name TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    fetched_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_market_prices_crop_loc ON market_prices_cache (crop, location);
+                CREATE INDEX IF NOT EXISTS idx_market_prices_expires_at ON market_prices_cache (expires_at);
                 """
             )
             # Safe additive migration for existing SQLite databases
@@ -670,6 +689,88 @@ class Store:
                     (limit,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---------- Market price cache ----------
+    @staticmethod
+    def _decode_price_cache(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        raw_payload = d.pop("payload_json", "{}")
+        try:
+            d["payload"] = json.loads(raw_payload) if raw_payload else {}
+        except (TypeError, json.JSONDecodeError):
+            d["payload"] = {}
+        return d
+
+    def get_cached_market_price(
+        self,
+        cache_key: str,
+        *,
+        now: float | None = None,
+        allow_expired: bool = False,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else now
+        with self._lock:
+            if allow_expired:
+                row = self._conn.execute(
+                    "SELECT * FROM market_prices_cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM market_prices_cache WHERE cache_key = ? AND expires_at > ?",
+                    (cache_key, ts),
+                ).fetchone()
+            return self._decode_price_cache(row)
+
+    def upsert_cached_market_price(self, entry: dict[str, Any]) -> dict[str, Any]:
+        payload_json = json.dumps(entry.get("payload") or {})
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO market_prices_cache (
+                    cache_key, crop, location, source, price_per_kg,
+                    raw_price, raw_unit, price_type, currency,
+                    reference_date, market_name, payload_json, fetched_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    crop = excluded.crop,
+                    location = excluded.location,
+                    source = excluded.source,
+                    price_per_kg = excluded.price_per_kg,
+                    raw_price = excluded.raw_price,
+                    raw_unit = excluded.raw_unit,
+                    price_type = excluded.price_type,
+                    currency = excluded.currency,
+                    reference_date = excluded.reference_date,
+                    market_name = excluded.market_name,
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    entry["cache_key"],
+                    entry["crop"],
+                    entry["location"],
+                    entry["source"],
+                    entry.get("price_per_kg"),
+                    float(entry["raw_price"]),
+                    entry["raw_unit"],
+                    entry.get("price_type"),
+                    entry.get("currency") or "NGN",
+                    entry.get("reference_date"),
+                    entry.get("market_name"),
+                    payload_json,
+                    float(entry["fetched_at"]),
+                    float(entry["expires_at"]),
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM market_prices_cache WHERE cache_key = ?",
+                (entry["cache_key"],),
+            ).fetchone()
+            return self._decode_price_cache(row)  # type: ignore[return-value]
 
 
 def create_store(
