@@ -18,7 +18,8 @@ Many farmers sell through middlemen because they can't see what buyers will pay 
 
 ```mermaid
 flowchart TD
-    A[A buyer calls Vox] --> B[Vox finds matching produce]
+    A[A buyer or farmer calls Vox] --> P[Optional: ask for the going market price]
+    P --> B[Vox finds matching produce]
     B --> C[Buyer names a price]
     C --> D[Vox calls the farmer]
     D --> E{Price agreed within 3 rounds?}
